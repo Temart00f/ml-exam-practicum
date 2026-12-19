@@ -93,8 +93,8 @@ time_s$lw_x$lw_y$lw_z$lh_x$lh_y$lh_z$la_x$la_y$la_z$ra_x$ra_y$ra_z$subj_id$gende
 <class 'pandas.core.frame.DataFrame'>
 RangeIndex: 4000 entries, 0 to 3999
 Data columns (total 21 columns):
- #   Column        Non-Null Count  Dtype  
----  ------        --------------  -----  
+ #   Column        Non-Null Count  Dtype
+---  ------        --------------  -----
  0   time_s        4000 non-null   float64
  1   lw_x          3783 non-null   float64
  2   lw_y          3802 non-null   float64
@@ -108,14 +108,14 @@ Data columns (total 21 columns):
  10  ra_x          3813 non-null   float64
  11  ra_y          3794 non-null   float64
  12  ra_z          3818 non-null   float64
- 13  subj_id       4000 non-null   string 
- 14  gender        4000 non-null   object 
- 15  age           4000 non-null   int64  
+ 13  subj_id       4000 non-null   string
+ 14  gender        4000 non-null   object
+ 15  age           4000 non-null   int64
  16  height_in     3833 non-null   float64
  17  weight_lbs    3816 non-null   float64
- 18  race          4000 non-null   object 
- 19  right_handed  4000 non-null   int64  
- 20  activity      4000 non-null   object 
+ 18  race          4000 non-null   object
+ 19  right_handed  4000 non-null   int64
+ 20  activity      4000 non-null   object
 dtypes: float64(15), int64(2), object(3), string(1)
 memory usage: 656.4+ KB
 ```
@@ -479,15 +479,15 @@ Index([2, 3], dtype='int32') Index([12, 1], dtype='int32')
 ## 3. Сначала определите, что модель увидит впервые
 * Независимые клиенты — случайный holdout. Для классификации stratify сохраняет доли, если каждый класс достаточно представлен. Для обычной регрессии уберите stratify.
 * Серии одного клиента — GroupShuffleSplit и GroupKFold. При редких классах проверьте их наличие в каждом фолде, попробуйте StratifiedGroupKFold.
-* Будущее — сортировка по времени, последние даты в тест, TimeSeriesSplit внутри прошлого. При перекрывающихся окнах оставляйте gap. Прогноз на дату t может использовать только известные тогда сведения.
+* Если по прошлым дням предсказываем будущий спрос, переходим к [примеру с датами](08_Scenarios.md#s1).
 
-Примеры ниже иллюстрируют разные постановки. Для датчиков выбираем группы.
+В этой задаче распознаём движение нового человека. Сравним два способа разделения и проверим, есть ли общие участники.
 
 Сначала делим случайно и считаем, сколько людей оказалось по обе стороны. Если число больше нуля, модель уже видела другие записи некоторых проверяемых людей.
 
 ```python
 # Сначала покажем проблему случайного split, затем оставим в работе деление по участникам.
-from sklearn.model_selection import train_test_split, GroupShuffleSplit, TimeSeriesSplit
+from sklearn.model_selection import train_test_split, GroupShuffleSplit
 
 # Нумеруем позиции строк независимо от пропусков в индексе после очистки.
 idx = np.arange(len(df))
@@ -516,29 +516,11 @@ a, b = next(
 X_train, X_test = df.iloc[a].copy(), df.iloc[b].copy()
 # При наличии хотя бы одного общего ID проверка прервёт выполнение.
 assert not set(X_train.subj_id) & set(X_test.subj_id)
-```
-
-Для прогноза на четверг можно взять среднее за понедельник, вторник и среду. Сначала shift(1) сдвигает данные на день, затем rolling(3) собирает три прошлых значения.
-
-```python
-# Для временной задачи создаём отдельный ежедневный ряд в хронологическом порядке.
-series = pd.Series(range(12), index=pd.date_range("2025-01-01", periods=12))
-print(pd.concat([series, series.shift(1).rolling(3).mean()], axis=1).tail())
-# Проверочный отрезок всегда позже обучающего. Между ними остаётся зазор в один шаг.
-for past, future in TimeSeriesSplit(3, gap=1).split(series):
-    print(past, "→", future)
+print("При разделении по людям общих участников:", len(set(X_train.subj_id) & set(X_test.subj_id)))
 ```
 
 ```text
-0    1
-2025-01-08   7  5.0
-2025-01-09   8  6.0
-2025-01-10   9  7.0
-2025-01-11  10  8.0
-2025-01-12  11  9.0
-[0 1] → [3 4 5]
-[0 1 2 3 4] → [6 7 8]
-[0 1 2 3 4 5 6 7] → [ 9 10 11]
+При разделении по людям общих участников: 0
 ```
 
 ### Выбросы и новые признаки
