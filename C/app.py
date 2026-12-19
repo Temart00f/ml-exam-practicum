@@ -7,10 +7,13 @@ import numpy as np
 import pandas as pd
 from flask import Flask, render_template_string, request
 
+# Используем имя модуля, чтобы Flask определил расположение приложения.
 app = Flask(__name__)
+# Ограничиваем размер всего входящего запроса пятью мегабайтами.
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
 # Открываем один раз при старте. В файле сохранены и медианы, и обученный лес.
 model = joblib.load(Path(__file__).with_name('model.joblib'))
+# Берём названия и порядок входов из обученной цепочки.
 fields = list(model.feature_names_in_)
 
 
@@ -19,10 +22,13 @@ def predict_csv(content):
     sep = '$' if b'$' in content.split(b'\n', 1)[0] else ','
     # Строковый тип сохраняет ведущие нули в идентификаторах.
     data = pd.read_csv(BytesIO(content), sep=sep, dtype={'subj_id': 'string'})
+    # Собираем все недостающие столбцы для одного сообщения об ошибке.
     missing = [c for c in ['subj_id', *fields] if c not in data]
     if missing:
         raise ValueError('Нет полей: ' + ', '.join(missing))
+    # Удаляем пробелы по краям ID до проверки на пустоту.
     ids = data.subj_id.str.strip()
+    # Отклоняем пустой файл, пропуски и идентификаторы из одних пробелов.
     if data.empty or ids.fillna('').eq('').any():
         raise ValueError('Нужны записи с заполненным subj_id.')
     # Восстанавливаем порядок осей из обучения. Случайные дополнительные поля исключаем.
@@ -30,6 +36,7 @@ def predict_csv(content):
     # Отдельные пустоты заполнит Pipeline. Полностью пустая запись не содержит измерений.
     if x.isna().all(axis=1).any() or np.isinf(x.to_numpy()).any():
         raise ValueError('Проверьте пустые строки датчиков и бесконечные значения.')
+    # Формируем две колонки, связывая ID с прогнозом для той же строки.
     return pd.DataFrame({'subj_id': ids, 'predict': model.predict(x)})
 
 
@@ -77,20 +84,31 @@ small{color:#486371}strong{color:#a63616}
 """
 
 
+# Регистрируем адрес приветственной страницы.
 @app.route('/')
+# GET открывает форму, POST обрабатывает отправленный файл.
 @app.route('/predict', methods=['GET', 'POST'])
 def page():
+    # При открытии страницы данные для прогноза ещё не переданы.
     if request.method == 'GET':
+        # Передаём в шаблон список обязательных входных полей.
         return render_template_string(PAGE, fields=fields)
     try:
+        # Извлекаем содержимое поля формы file и передаём его функции прогнозирования.
         result = predict_csv(request.files['file'].read())
+    # Перехватываем ошибки содержимого файла и отсутствующего поля формы.
     except (ValueError, KeyError) as exc:
+        # Показываем причину в форме и возвращаем HTTP-статус ошибки клиента.
         return render_template_string(PAGE, fields=fields, error=str(exc)), 400
     # В ссылку помещаем весь CSV. В браузере для удобства показываем первые восемь строк.
     encoded = base64.b64encode(result.to_csv(index=False).encode()).decode()
+    # Преобразуем первые восемь ответов в HTML без индекса pandas.
     return render_template_string(PAGE, table=result.head(8).to_html(index=False),
+                                  # Передаём полную выгрузку и фактическое количество показанных записей.
                                   download=encoded, count=min(8, len(result)), total=len(result))
 
 
+# При импорте для тестирования сервер запускаться не должен.
 if __name__ == '__main__':
+    # Принимаем подключения только с этого компьютера на порту 5050.
     app.run(host='127.0.0.1', port=5050)

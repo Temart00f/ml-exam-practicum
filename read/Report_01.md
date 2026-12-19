@@ -45,13 +45,16 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 for folder in ["A", "B", "C"]:
+    # Разрешаем повторный запуск при уже существующих каталогах.
     Path(folder).mkdir(exist_ok=True)
 
 
 # Внутри архива используем короткие имена, чтобы файлы открывались из одной папки.
 def archive(folder, names):
+    # Создаём архив модуля заново. Код 8 соответствует сжатию DEFLATE.
     with ZipFile(Path(folder) / "data.zip", "w", compression=8) as z:
         for name in names:
+            # Записываем файл в корень архива без имени внешнего каталога.
             z.write(Path(folder) / name, name)
 ```
 
@@ -59,7 +62,9 @@ def archive(folder, names):
 # У исходной таблицы разделитель — знак доллара, у меток обычная запятая.
 raw = pd.read_csv("data.csv", sep="$")
 labels = pd.read_csv("labels.csv")
+# Сверяем размер таблиц и требуем ровно один столбец ответов с ожидаемым именем.
 assert len(raw) == len(labels) and labels.columns.tolist() == ["activity"]
+# Присоединяем ответы по исходным индексам до удаления строк.
 df = raw.join(labels)
 print(df.shape, df.subj_id.nunique(), "участника")
 display(df[["time_s", "lw_x", "lw_y", "activity"]].head(3), df.activity.value_counts())
@@ -129,13 +134,18 @@ places = {
     "ra": "правая лодыжка",
 }
 axes = {
+    # Составляем имя столбца и расшифровку с заглавной буквой оси.
     f"{p}_{a}": f"{place}, ускорение по {a.upper()}, g"
+    # Перебираем коды датчиков вместе с названиями мест крепления.
     for p, place in places.items()
+    # Для каждого датчика создаём три записи по направлениям измерения.
     for a in "xyz"
 }
+# Ключи словаря образуют упорядоченный список входов модели.
 features = list(axes)
 meaning = {
     "time_s": "секунды после запуска",
+    # Распаковываем описания всех осей в общий словарь полей.
     **axes,
     "subj_id": "код человека",
     "gender": "пол",
@@ -146,8 +156,10 @@ meaning = {
     "right_handed": "1 — правша, 0 — иначе",
     "activity": "тип активности",
 }
+# Сравниваем множества имён, чтобы обнаружить пропущенные и лишние столбцы.
 assert set(df) == set(meaning)
 display(pd.DataFrame({"описание": meaning, "тип": df.dtypes, "пусто": df.isna().sum()}))
+# Проверяем фактические категории анкеты по каждому полю.
 for c in ["gender", "race", "right_handed"]:
     print(c, df[c].unique())
 display(df.describe().T[["min", "max"]])
@@ -409,14 +421,21 @@ mapping = {
     "walking": "walking",
     "descending stairs": "descending stairs",
     "driving": "driving",
+    # Объединяем прочие действия под короткой меткой other.
     "non-study activity": "other",
 }
+# Разрешаем четыре сохраняемых значения и отдельно исключаемый подъём.
 assert df.activity.isin([*mapping, "ascending stairs"]).all()
+# Убираем только подъём по лестнице, сохраняя наблюдения спуска.
 df = df.loc[df.activity != "ascending stairs"].copy()
 print("Повторов:", df.duplicated().sum())
+# Оставляем по одному экземпляру каждой полностью совпадающей записи.
 df = df.drop_duplicates()
+# Переводим исходные ответы в согласованные имена классов.
 df["activity"] = df.activity.map(mapping)
+# Раскрываем список осей между ID и целью, затем перенумеровываем строки.
 df = df[["subj_id", *features, "activity"]].reset_index(drop=True)
+# Без ID нельзя гарантировать разделение по людям.
 assert df.subj_id.notna().all()
 ```
 
@@ -425,20 +444,28 @@ assert df.subj_id.notna().all()
 ```
 
 ```python
+# Задаём одно случайное разбиение с резервом около 20% участников.
 split = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+# Получаем позиции строк с учётом принадлежности одному человеку.
 i, j = next(split.split(df, groups=df.subj_id))
+# Выбираем записи по позициям и создаём независимые копии.
 train, test = df.iloc[i].copy(), df.iloc[j].copy()
 # Пересечение должно быть пустым. Иначе часть тестовых людей уже знакома модели.
 assert set(train.subj_id).isdisjoint(test.subj_id)
 print("Участники:", train.subj_id.nunique(), test.subj_id.nunique())
 display(
     pd.concat(
+        # Считаем число примеров каждой активности отдельно для двух частей.
         [part.activity.value_counts() for part in (train, test)],
+        # Сопоставляем количества по названию активности в соседних столбцах.
         axis=1,
+        # Подписываем столбцы в том же порядке, что и таблицы выше.
         keys=["train", "test"],
     )
 )
+# Разделяем измерения, ответы и ID для групповой проверки.
 X_train, y_train, groups = train[features], train.activity, train.subj_id
+# Из теста берём те же оси в том же порядке и соответствующие ответы.
 X_test, y_test = test[features], test.activity
 ```
 
@@ -489,28 +516,37 @@ X_test, y_test = test[features], test.activity
 ```python
 # Границы служат для диагностики. Отдельно обучаем заполнение для выгрузки модуля А.
 q1, q3 = X_train.quantile(0.25), X_train.quantile(0.75)
+# Для каждой оси задаём свой отступ в полтора межквартильных размаха.
 gap = 1.5 * (q3 - q1)
+# Проверяем всю матрицу на бесконечности. Пропуски обработаем отдельно.
 assert not np.isinf(df[features].to_numpy()).any()
 display(
     pd.DataFrame(
         {
+            # Считаем пропущенные измерения по каждой оси.
             "пропуски": X_train.isna().sum(),
+            # Показываем, каким значением будет заменена пустота в каждом поле.
             "медиана": X_train.median(),
+            # Объединяем два условия через логическое ИЛИ и считаем выходы за границы.
             "за границами": ((X_train < q1 - gap) | (X_train > q3 + gap)).sum(),
         }
     )
 )
+# Запоминаем медианы исключительно по обучающим записям.
 fill = SimpleImputer(strategy="median").fit(X_train)
 
 
 def prepare(part):
+    # Сохраняем исходную таблицу с пропусками для последующей кросс-валидации.
     result = part.copy()
     # Медианы уже вычислены. На тесте вызываем только transform.
     result[features] = fill.transform(part[features])
+    # Первое any проверяет столбцы, второе объединяет результаты в один флаг.
     assert not result.isna().any().any()
     return result
 
 
+# К обеим выборкам применяем одни и те же обучающие медианы.
 clean, holdout = prepare(train), prepare(test)
 ```
 
@@ -610,7 +646,9 @@ clean, holdout = prepare(train), prepare(test)
 # include=all добавляет частоты строковых значений к статистикам чисел.
 display(clean.describe(include="all").T, holdout.describe(include="all").T)
 for part, name in [(clean, "train"), (holdout, "test")]:
+    # Записываем подготовленную часть без служебного индекса pandas.
     part.to_csv(f"A/{name}.csv", index=False)
+# Включаем в первый архив только две подготовленные таблицы.
 archive("A", ["train.csv", "test.csv"])
 ```
 
@@ -1060,16 +1098,22 @@ archive("A", ["train.csv", "test.csv"])
 # Одинаковая шкала от −1 до 1 позволяет сравнивать знаки и величины на трёх картах.
 Z = clean[features]
 fig, panels = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
+# Каждой области рисунка назначаем отдельный метод расчёта.
 for ax, method in zip(panels, ["pearson", "spearman", "kendall"]):
+    # Вычисляем коэффициенты для всех пар столбцов.
     corr = Z.corr(method=method)
+    # Фиксируем пределы цветов, чтобы сравнить матрицы между собой.
     pic = ax.imshow(corr, cmap="RdBu_r", vmin=-1, vmax=1)
     ax.set(xticks=range(12), yticks=range(12), title=method)
+    # Поворачиваем имена осей, чтобы они не перекрывались.
     ax.set_xticklabels(features, rotation=90)
     ax.set_yticklabels(features)
     # Оставляем только верхний треугольник без диагонали. Каждая пара встречается один раз.
     pairs = corr.where(np.triu(np.ones(corr.shape), 1).astype(bool)).stack()
+    # Находим пару с максимальной силой связи независимо от её знака.
     pair = pairs.abs().idxmax()
     print(method, pair, round(pairs[pair], 3))
+# Добавляем общую цветовую шкалу к трём графикам.
 fig.colorbar(pic, ax=panels)
 plt.show()
 ```
@@ -1103,12 +1147,15 @@ ANOVA F сравнивает разброс средних между класс
 from sklearn.feature_selection import f_classif, mutual_info_classif
 
 scores = pd.DataFrame(
+    # Из результата ANOVA берём F-статистики и рядом записываем взаимную информацию.
     {"F": f_classif(Z, y_train)[0], "MI": mutual_info_classif(Z, y_train, random_state=42)},
     index=features,
 )
+# Разводим показатели на два графика из-за разного масштаба.
 scores.plot.bar(subplots=True, layout=(1, 2), figsize=(10, 3), legend=False)
 plt.tight_layout()
 plt.show()
+# Присваиваем лучшим значениям ранг 1 и сортируем по среднему месту двух методов.
 rank = scores.rank(ascending=False).mean(axis=1).sort_values()
 display(scores.assign(mean_rank=rank).loc[rank.index])
 display(Z.groupby(y_train)[rank.index[:3]].median())
@@ -1274,8 +1321,11 @@ from sklearn.utils.class_weight import compute_sample_weight
 
 SEED = 42
 grids = {
+    # Меняем обратную силу регуляризации логистической модели.
     "Logistic": {"C": [0.1, 1, 10]},
+    # Перебираем совместно штраф за ошибки и параметр ядра.
     "SVM": {"C": [1, 10], "gamma": ["scale", 0.03]},
+    # Проверяем два ограничения глубины и два минимальных размера листа.
     "Forest": {"max_depth": [10, None], "min_samples_leaf": [1, 4]},
 }
 
@@ -1283,10 +1333,13 @@ grids = {
 def make_classifier(name, params):
     """По имени создаёт новую модель. Параметры конкретной пробы задаст GridSearchCV."""
     if name == "Logistic":
+        # Распаковываем словарь настроек в именованные параметры регрессии.
         return LogisticRegression(max_iter=1500, **params)
     if name == "SVM":
+        # Создаём классификатор с ядром RBF по умолчанию.
         return SVC(random_state=SEED, **params)
     if name == "Forest":
+        # Фиксируем число деревьев и зерно при сравнении настроек леса.
         return RandomForestClassifier(n_estimators=120, random_state=SEED, **params)
     raise ValueError(name)
 
@@ -1297,8 +1350,10 @@ def build_pipeline(name):
     scaler = "passthrough" if name == "Forest" else StandardScaler()
     return Pipeline(
         [
+            # Медианы будут вычислены заново внутри каждого обучающего фолда.
             ("fill", SimpleImputer(strategy="median")),
             ("scale", scaler),
+            # Создаём исходный классификатор, параметры которого заменит поиск.
             ("model", make_classifier(name, {})),
         ]
     )
@@ -1309,24 +1364,32 @@ def tune_pair(name, grid):
     """Проверяет все настройки модели, оставляя каждого человека целиком в одном фолде."""
     # Префикс model__ направляет параметры последнему шагу Pipeline.
     params = {"model__" + key: values for key, values in grid.items()}
+    # Создаём поиск, который переберёт все комбинации заданной сетки.
     search = GridSearchCV(
         build_pipeline(name),
         params,
+        # Даём каждому классу одинаковый вес в итоговом F1.
         scoring="f1_macro",
+        # Делим участников на четыре группы без пересечения между обучением и проверкой.
         cv=GroupKFold(4),
+        # При неудачной конфигурации сразу показываем исключение.
         error_score="raise",
     )
     # groups определяет разбиение. В признаки идентификатор не попадает.
     search.fit(X_train, y_train, groups=groups)
+    # Возвращаем объект с таблицей проб и обученным победителем.
     return search
 
 
 fitted, results = {}, []
 for name, grid in grids.items():
+    # Подбираем настройки только из сетки текущего алгоритма.
     search = tune_pair(name, grid)
     # best_estimator_ уже обучен заново на всех 25 участниках train.
     fitted[name] = search.best_estimator_
+    # Из всех значений разброса выбираем строку лучшей конфигурации.
     std = search.cv_results_["std_test_score"][search.best_index_]
+    # Собираем среднее, разброс и настройки в одну строку сравнения.
     results.append([name, search.best_score_, std, search.best_params_])
 ```
 
@@ -1334,7 +1397,9 @@ for name, grid in grids.items():
 # Фиксируем победителя по фолдам до первого вызова predict на тестовых участниках.
 table = pd.DataFrame(results, columns=["model", "F1 CV", "std", "params"]).set_index("model")
 display(table)
+# Получаем название модели с наибольшим средним F1.
 winner = table["F1 CV"].idxmax()
+# По имени достаём уже обученную цепочку из словаря.
 best = fitted[winner]
 print("Выбор по CV:", winner, best)
 ```
@@ -1394,25 +1459,34 @@ def calculate_metrics_clf(y_true, y_pred):
     """Возвращает точность и F1 с равным и пропорциональным весом классов."""
     # Внутри редкого класса каждой строке назначается больший вес.
     weights = compute_sample_weight("balanced", y_true)
+    # Вычисляем долю правильных решений с учётом этих весов.
     wa = accuracy_score(y_true, y_pred, sample_weight=weights)
+    # Сверяем результат со средней полнотой классов с допуском на округление.
     assert np.isclose(wa, balanced_accuracy_score(y_true, y_pred))
     return {
+        # Для обычной точности каждая запись имеет одинаковый вес.
         "accuracy": accuracy_score(y_true, y_pred),
         "weighted accuracy": wa,
+        # Усредняем F1 четырёх классов поровну.
         "macro F1": f1_score(y_true, y_pred, average="macro"),
+        # Вклад класса в F1 пропорционален числу его тестовых строк.
         "weighted F1": f1_score(y_true, y_pred, average="weighted"),
     }
 
 
+# Находим самый частый класс train для базового прогноза.
 baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
 rows = {}
+# Добавляем к обученным моделям константный ориентир.
 for name, estimator in {"constant": baseline, **fitted}.items():
+    # Считаем одинаковый набор метрик на одних и тех же людях.
     rows[name] = calculate_metrics_clf(y_test, estimator.predict(X_test))
 display(pd.DataFrame(rows).T)
 
 # Для поклассового отчёта берём именно победителя, независимо от порядка цикла.
 pred = best.predict(X_test)
 print(classification_report(y_test, pred, digits=3))
+# Строим матрицу по истинным и предсказанным классам.
 ConfusionMatrixDisplay.from_predictions(
     y_test, pred, xticks_rotation=30, cmap="Blues", colorbar=False
 )
@@ -1482,13 +1556,20 @@ descending stairs      0.909     0.870     0.889        92
 ```python
 # Столбец k соответствует classes_[k]. Для текущего класса временно превращаем метки в True и False.
 values = (
+    # Для вероятностной модели берём все столбцы вероятностей.
     best.predict_proba(X_test)
+    # Проверяем, доступен ли у выбранной цепочки метод predict_proba.
     if hasattr(best, "predict_proba")
+    # Для SVM без вероятностей используем непрерывные оценки решения.
     else best.decision_function(X_test)
 )
+# Сопоставляем номер столбца с именем класса из обученной модели.
 for k, label in enumerate(best.classes_):
+    # Считаем текущую активность положительной, все остальные отрицательными.
     fp, tp, _ = roc_curve(y_test == label, values[:, k])
+    # Добавляем на график кривую и площадь под ней для текущего класса.
     plt.plot(fp, tp, label=f"{label} · {auc(fp,tp):.3f}")
+# Диагональ показывает ориентир случайного ранжирования.
 plt.plot([0, 1], [0, 1], "k--")
 plt.xlabel("FPR")
 plt.ylabel("TPR")
@@ -1512,12 +1593,16 @@ B/data.zip содержит те же подготовленные таблиц�
 ```python
 # Обе модели сохраняем вместе с их преобразованиями. Перед передачей сверяем прогноз загруженного леса.
 joblib.dump(fitted["SVM"], "B/svm.joblib", compress=3)
+# Сжимаем всю цепочку победителя CV, включая подготовку данных.
 joblib.dump(best, "B/model.joblib", compress=3)
 # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
 assert np.array_equal(joblib.load("B/model.joblib").predict(X_test), pred)
 for name in ["train.csv", "test.csv"]:
+    # Копируем готовые CSV побайтно без повторного округления чисел.
     Path("B", name).write_bytes(Path("A", name).read_bytes())
+# Упаковываем обе таблицы и обе обученные модели.
 archive("B", ["train.csv", "test.csv", "model.joblib", "svm.joblib"])
+# Берём по примеру каждого класса, убирая правильные ответы из входного файла.
 test.groupby("activity").head(1).drop(columns="activity").to_csv("C/example.csv", index=False)
 ```
 
@@ -1536,6 +1621,7 @@ Flask связывает адрес с функцией page. GET показыв
 from IPython.display import Image
 from shutil import copyfile
 
+# Помещаем модель в каталог, из которого её загружает приложение.
 copyfile("B/model.joblib", "C/model.joblib")
 for number in range(1, 5):
     display(Image(filename=f"C/{number}.png", width=800))
@@ -1557,15 +1643,21 @@ for number in range(1, 5):
 from io import BytesIO
 from runpy import run_path
 
+# Получаем словарь объектов скрипта без запуска слушающего сервера.
 service = run_path("C/app.py")
+# Создаём клиент, который отправляет запросы прямо в приложение.
 client = service["app"].test_client()
 sample = pd.read_csv("C/example.csv")
 downloaded = pd.read_csv("C/prediction.csv")
+# Проверяем точные имена и порядок двух требуемых полей.
 assert list(downloaded) == ["subj_id", "predict"]
+# Сверяем последовательность ID до и после прогноза.
 assert downloaded.subj_id.equals(sample.subj_id)
 # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
 assert np.array_equal(downloaded.predict, best.predict(sample[features]))
+# Имитируем загрузку CSV без обязательных измерений.
 response = client.post("/predict", data={"file": (BytesIO(b"subj_id\n1\n"), "bad.csv")})
+# Убеждаемся, что неполный файл получил ответ об ошибке ввода.
 assert response.status_code == 400
 display(downloaded)
 ```
@@ -1616,11 +1708,15 @@ from pptx import Presentation
 from pptx.util import Inches
 
 deck = Presentation()
+# Задаём пропорции 16 к 9 в дюймах, как у снимков экрана.
 deck.slide_width, deck.slide_height = Inches(13 + 1 / 3), Inches(7.5)
 for number in range(1, 5):
+    # Выбираем пустой макет стандартного шаблона без заголовков.
     slide = deck.slides.add_slide(deck.slide_layouts[6])
+    # Размещаем снимок от левого верхнего угла на всю площадь слайда.
     slide.shapes.add_picture(f"C/{number}.png", 0, 0, deck.slide_width, deck.slide_height)
 deck.save("C/demo.pptx")
+# Повторно открываем файл и сверяем число слайдов с условием.
 assert len(Presentation("C/demo.pptx").slides) == 4
 archive(
     "C",
@@ -1634,7 +1730,9 @@ archive(
     ],
 )
 for module in "ABC":
+    # Открываем каждый готовый архив в режиме чтения.
     with ZipFile(f"{module}/data.zip") as z:
+        # testzip возвращает None, если все записи прошли проверку целостности.
         assert z.testzip() is None
         print(module, z.namelist())
 ```

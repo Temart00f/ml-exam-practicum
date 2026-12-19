@@ -52,18 +52,26 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 task = "classification"
+# Останавливаем выполнение при опечатке в названии задачи.
 assert task in ["classification", "regression"]
+# Флаг переключает модели, разбиение и метрики во всех следующих ячейках.
 classification = task == "classification"
+# Берём таблицу с ответами вместе с признаками через атрибут frame.
 df = load_iris(as_frame=True).frame if classification else load_diabetes(as_frame=True).frame
 target = "target"
+# Убираем строки без ответа и полные повторы до разделения выборки.
 df = df.dropna(subset=[target]).drop_duplicates()
+# Извлекаем цель отдельно и исключаем её из входов модели.
 X_train, y_train = df.drop(columns=target), df[target]
 # Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
 X_train, X_test, y_train, y_test = train_test_split(
     X_train,
     y_train,
+    # Откладываем пятую часть строк для итоговой проверки.
     test_size=0.2,
+    # Фиксируем генератор, чтобы при повторе попали те же строки.
     random_state=42,
+    # Сохраняем доли классов. Для непрерывной цели отключаем стратификацию.
     stratify=y_train if classification else None,
 )
 print(X_train.shape, X_test.shape)
@@ -111,14 +119,19 @@ display(X_train.head(2))
 ```python
 # Списки полей определяем по train. Одинаковый ColumnTransformer обработает все будущие строки.
 numbers = X_train.select_dtypes(include="number").columns.tolist()
+# Разность списков оставляет все остальные поля, включая текст.
 categories = X_train.columns.difference(numbers).tolist()
+# Задаём отдельное преобразование для каждой группы столбцов.
 prep = ColumnTransformer(
     [
+        # Числа заполняем медианой своего столбца и приводим к общей шкале.
         ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numbers),
         (
             "cat",
             make_pipeline(
+                # Вместо пустой категории берём самое частое значение обучающей части.
                 SimpleImputer(strategy="most_frequent"),
+                # Для неизвестного значения все индикаторы этого поля будут нулевыми.
                 OneHotEncoder(handle_unknown="ignore"),
             ),
             categories,
@@ -141,31 +154,51 @@ print(numbers, categories)
 ```python
 # Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
 if classification:
+    # Увеличиваем предел числа итераций для сходимости оптимизатора.
     linear = LogisticRegression(max_iter=2000)
+    # Дерево учится разделять классы порогами признаков.
     tree = DecisionTreeClassifier(random_state=42)
+    # Лес усредняет оценки нескольких деревьев, уменьшая зависимость от одного разбиения.
     forest = RandomForestClassifier(random_state=42, n_estimators=80)
+    # После двойного подчёркивания указываем имя параметра внутри шага model.
     strength = "model__C"
+    # Каждый из четырёх фолдов сохраняет примерно те же пропорции классов.
     cv = StratifiedKFold(4, shuffle=True, random_state=42)
+    # Усредняем F1 по классам с одинаковым весом даже при разной численности.
     scoring = "f1_macro"
 else:
+    # Ridge сжимает большие коэффициенты квадратичным штрафом.
     linear = Ridge()
+    # В каждом листе регрессор по умолчанию выдаёт среднее значение цели.
     tree = DecisionTreeRegressor(random_state=42)
+    # Регрессионный лес усредняет числовые прогнозы деревьев.
     forest = RandomForestRegressor(random_state=42, n_estimators=80)
+    # Чем больше alpha, тем сильнее штраф за величину коэффициентов.
     strength = "model__alpha"
+    # Перемешиваем независимые наблюдения перед делением на четыре части.
     cv = KFold(4, shuffle=True, random_state=42)
+    # sklearn максимизирует оценку, поэтому для минимизации MAE используем её со знаком минус.
     scoring = "neg_mean_absolute_error"
 
+# Связываем подготовку и обучение. На каждом фолде они будут выполняться вместе.
 pipeline = Pipeline([("prep", prep), ("model", linear)])
+# Каждый словарь описывает отдельный набор допустимых комбинаций.
 grid = [
+    # Ключ strength подставляет C или alpha в зависимости от задачи.
     {"model": [linear], strength: [0.1, 1, 10]},
+    # Сравниваем деревья с ограничениями глубины в три и шесть уровней.
     {"model": [tree], "model__max_depth": [3, 6]},
+    # Задаём минимальное число обучающих строк в конечном листе.
     {"model": [forest], "model__min_samples_leaf": [1, 4]},
 ]
+# Создаём поиск, который переберёт все комбинации заданной сетки.
 search = GridSearchCV(
+    # Сохраняем оценки на обучении для сравнения с валидацией.
     pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
 )
 # Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
 search.fit(X_train, y_train)
+# В таблице test означает валидационный фолд, rank=1 соответствует лучшему среднему.
 cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
 display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
 print("Лучшие параметры", search.best_params_)
@@ -263,16 +296,20 @@ from sklearn.metrics import (
 
 # GridSearchCV уже переобучил победителя на всей обучающей части.
 best = search.best_estimator_
+# Применяем сохранённые преобразования и получаем один ответ на строку теста.
 pred = best.predict(X_test)
 if classification:
     print(classification_report(y_test, pred, zero_division=0))
 else:
     print(
         "MAE",
+        # Усредняем модули отклонений, чтобы ошибки разных знаков не компенсировались.
         mean_absolute_error(y_test, pred),
         "RMSE",
+        # Корень возвращает среднюю квадратичную ошибку в единицы цели.
         np.sqrt(mean_squared_error(y_test, pred)),
         "R²",
+        # Сравниваем остаточный разброс с разбросом цели вокруг её среднего.
         r2_score(y_test, pred),
     )
 ```
@@ -302,17 +339,25 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import joblib
 
+# После выхода из блока Python удалит временную папку вместе с содержимым.
 with TemporaryDirectory() as folder:
     root = Path(folder)
+    # Записываем всю цепочку, включая обученные преобразования.
     joblib.dump(best, root / "model.joblib")
+    # Загружаем созданный нами файл для контрольного прогноза.
     restored = joblib.load(root / "model.joblib")
     # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
     assert np.array_equal(restored.predict(X_test), pred)
+    # Связываем прогнозы с исходными индексами в текущем порядке теста.
     output = pd.DataFrame({"row_id": X_test.index, "predict": pred})
+    # Отключаем запись дополнительного столбца индекса.
     output.to_csv(root / "prediction.csv", index=False)
+    # Режим w создаёт архив заново, ZIP_DEFLATED включает сжатие.
     with ZipFile(root / "data.zip", "w", ZIP_DEFLATED) as z:
         for name in ["model.joblib", "prediction.csv"]:
+            # Второй аргумент задаёт имя внутри архива без локального пути.
             z.write(root / name, name)
+    # Открываем готовый архив для проверки списка файлов и контрольных сумм.
     with ZipFile(root / "data.zip") as z:
         print(z.namelist(), z.testzip())
     display(output.head())
@@ -380,18 +425,26 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
 task = "regression"
+# Останавливаем выполнение при опечатке в названии задачи.
 assert task in ["classification", "regression"]
+# Флаг переключает модели, разбиение и метрики во всех следующих ячейках.
 classification = task == "classification"
+# Берём таблицу с ответами вместе с признаками через атрибут frame.
 df = load_iris(as_frame=True).frame if classification else load_diabetes(as_frame=True).frame
 target = "target"
+# Убираем строки без ответа и полные повторы до разделения выборки.
 df = df.dropna(subset=[target]).drop_duplicates()
+# Извлекаем цель отдельно и исключаем её из входов модели.
 X_train, y_train = df.drop(columns=target), df[target]
 # Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
 X_train, X_test, y_train, y_test = train_test_split(
     X_train,
     y_train,
+    # Откладываем пятую часть строк для итоговой проверки.
     test_size=0.2,
+    # Фиксируем генератор, чтобы при повторе попали те же строки.
     random_state=42,
+    # Сохраняем доли классов. Для непрерывной цели отключаем стратификацию.
     stratify=y_train if classification else None,
 )
 print(X_train.shape, X_test.shape)
@@ -457,14 +510,19 @@ display(X_train.head(2))
 ```python
 # Списки полей определяем по train. Одинаковый ColumnTransformer обработает все будущие строки.
 numbers = X_train.select_dtypes(include="number").columns.tolist()
+# Разность списков оставляет все остальные поля, включая текст.
 categories = X_train.columns.difference(numbers).tolist()
+# Задаём отдельное преобразование для каждой группы столбцов.
 prep = ColumnTransformer(
     [
+        # Числа заполняем медианой своего столбца и приводим к общей шкале.
         ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numbers),
         (
             "cat",
             make_pipeline(
+                # Вместо пустой категории берём самое частое значение обучающей части.
                 SimpleImputer(strategy="most_frequent"),
+                # Для неизвестного значения все индикаторы этого поля будут нулевыми.
                 OneHotEncoder(handle_unknown="ignore"),
             ),
             categories,
@@ -487,31 +545,51 @@ print(numbers, categories)
 ```python
 # Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
 if classification:
+    # Увеличиваем предел числа итераций для сходимости оптимизатора.
     linear = LogisticRegression(max_iter=2000)
+    # Дерево учится разделять классы порогами признаков.
     tree = DecisionTreeClassifier(random_state=42)
+    # Лес усредняет оценки нескольких деревьев, уменьшая зависимость от одного разбиения.
     forest = RandomForestClassifier(random_state=42, n_estimators=80)
+    # После двойного подчёркивания указываем имя параметра внутри шага model.
     strength = "model__C"
+    # Каждый из четырёх фолдов сохраняет примерно те же пропорции классов.
     cv = StratifiedKFold(4, shuffle=True, random_state=42)
+    # Усредняем F1 по классам с одинаковым весом даже при разной численности.
     scoring = "f1_macro"
 else:
+    # Ridge сжимает большие коэффициенты квадратичным штрафом.
     linear = Ridge()
+    # В каждом листе регрессор по умолчанию выдаёт среднее значение цели.
     tree = DecisionTreeRegressor(random_state=42)
+    # Регрессионный лес усредняет числовые прогнозы деревьев.
     forest = RandomForestRegressor(random_state=42, n_estimators=80)
+    # Чем больше alpha, тем сильнее штраф за величину коэффициентов.
     strength = "model__alpha"
+    # Перемешиваем независимые наблюдения перед делением на четыре части.
     cv = KFold(4, shuffle=True, random_state=42)
+    # sklearn максимизирует оценку, поэтому для минимизации MAE используем её со знаком минус.
     scoring = "neg_mean_absolute_error"
 
+# Связываем подготовку и обучение. На каждом фолде они будут выполняться вместе.
 pipeline = Pipeline([("prep", prep), ("model", linear)])
+# Каждый словарь описывает отдельный набор допустимых комбинаций.
 grid = [
+    # Ключ strength подставляет C или alpha в зависимости от задачи.
     {"model": [linear], strength: [0.1, 1, 10]},
+    # Сравниваем деревья с ограничениями глубины в три и шесть уровней.
     {"model": [tree], "model__max_depth": [3, 6]},
+    # Задаём минимальное число обучающих строк в конечном листе.
     {"model": [forest], "model__min_samples_leaf": [1, 4]},
 ]
+# Создаём поиск, который переберёт все комбинации заданной сетки.
 search = GridSearchCV(
+    # Сохраняем оценки на обучении для сравнения с валидацией.
     pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
 )
 # Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
 search.fit(X_train, y_train)
+# В таблице test означает валидационный фолд, rank=1 соответствует лучшему среднему.
 cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
 display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
 print("Лучшие параметры", search.best_params_)
@@ -609,16 +687,20 @@ from sklearn.metrics import (
 
 # GridSearchCV уже переобучил победителя на всей обучающей части.
 best = search.best_estimator_
+# Применяем сохранённые преобразования и получаем один ответ на строку теста.
 pred = best.predict(X_test)
 if classification:
     print(classification_report(y_test, pred, zero_division=0))
 else:
     print(
         "MAE",
+        # Усредняем модули отклонений, чтобы ошибки разных знаков не компенсировались.
         mean_absolute_error(y_test, pred),
         "RMSE",
+        # Корень возвращает среднюю квадратичную ошибку в единицы цели.
         np.sqrt(mean_squared_error(y_test, pred)),
         "R²",
+        # Сравниваем остаточный разброс с разбросом цели вокруг её среднего.
         r2_score(y_test, pred),
     )
 ```
@@ -640,17 +722,25 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import joblib
 
+# После выхода из блока Python удалит временную папку вместе с содержимым.
 with TemporaryDirectory() as folder:
     root = Path(folder)
+    # Записываем всю цепочку, включая обученные преобразования.
     joblib.dump(best, root / "model.joblib")
+    # Загружаем созданный нами файл для контрольного прогноза.
     restored = joblib.load(root / "model.joblib")
     # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
     assert np.array_equal(restored.predict(X_test), pred)
+    # Связываем прогнозы с исходными индексами в текущем порядке теста.
     output = pd.DataFrame({"row_id": X_test.index, "predict": pred})
+    # Отключаем запись дополнительного столбца индекса.
     output.to_csv(root / "prediction.csv", index=False)
+    # Режим w создаёт архив заново, ZIP_DEFLATED включает сжатие.
     with ZipFile(root / "data.zip", "w", ZIP_DEFLATED) as z:
         for name in ["model.joblib", "prediction.csv"]:
+            # Второй аргумент задаёт имя внутри архива без локального пути.
             z.write(root / name, name)
+    # Открываем готовый архив для проверки списка файлов и контрольных сумм.
     with ZipFile(root / "data.zip") as z:
         print(z.namelist(), z.testzip())
     display(output.head())

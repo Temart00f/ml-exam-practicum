@@ -28,21 +28,29 @@ from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LogisticRegression
 
 SEED = 42
+# Локальный генератор делает случайные данные повторяемыми при запуске с начала.
 rng = np.random.default_rng(SEED)
 # Сумма связана со стажем. Это позволит проверить пользу соседей при заполнении.
 df = pd.DataFrame(
     {
+        # Верхняя граница исключается, поэтому стаж лежит от 1 до 59 месяцев.
         "months": rng.integers(1, 60, 600),
+        # Вероятности соответствуют значениям в списке, включая отсутствие города.
         "city": rng.choice(["Омск", "Томск", "Пермь", None], 600, p=[0.5, 0.3, 0.15, 0.05]),
     }
 )
+# Увеличиваем ожидаемую сумму со стажем и добавляем случайный разброс.
 df["amount"] = 1000 + df["months"] * 80 + rng.normal(0, 400, len(df))
 df["late"] = (
+    # Прибавка применяется только к строкам, где условие по городу истинно.
     df["amount"] + 900 * df["city"].eq("Пермь") + rng.normal(0, 850, len(df)) > 4800
+# Переводим логический результат сравнения в метки 0 и 1.
 ).astype(int)
 # Имитируем ошибку единиц в одной записи и пропуски в анкетах.
 df.loc[4, "amount"] *= 20
+# Случайно выбираем 15% индексов и скрываем у них только сумму.
 df.loc[df.sample(frac=0.15, random_state=SEED).index, "amount"] = np.nan
+# Смотрим типы и количество непустых значений в каждом поле.
 df.info()
 display(df.head(), df["late"].value_counts(normalize=True))
 ```
@@ -118,21 +126,28 @@ Name: proportion, dtype: float64
 ```
 
 ```python
+# Считаем отсутствующие значения по каждому полю отдельно.
 missing = df.isna().sum()
 # Долю считаем от всех заявок. nunique по умолчанию исключает пропуски.
 display(
     pd.DataFrame(
         {
             "пропусков": missing,
+            # Делим число пропусков на размер таблицы, округляем только для показа.
             "доля, %": (100 * missing / len(df)).round(2),
+            # Считаем кардинальность каждого столбца без пропусков.
             "различных": df.nunique(),
+            # Применяем расчёт отдельно к каждому столбцу.
             "доля моды": df.apply(
+                # Учитываем NaN как отдельное значение и берём максимальную относительную частоту.
                 lambda x: x.value_counts(dropna=False, normalize=True).max()
             ),
         }
     )
 )
+# Получаем признаки и ответы обеих частей одним согласованным разбиением.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Исключаем просрочку из признаков, сохраняя её как отдельный ответ.
     df.drop(columns="late"), df["late"], test_size=0.2, stratify=df["late"], random_state=SEED
 )
 num_features = ["months", "amount"]
@@ -231,32 +246,45 @@ def fit_imputer(method, data, k=5):
     """Запоминает параметры train и возвращает функцию для заполнения новых строк."""
     # Соседи чувствительны к единицам. Масштаб запоминаем до заполнения.
     scaler = StandardScaler()
+    # Запоминаем среднее и масштаб на переданных строках, оставляя NaN для заполнения.
     scaled = scaler.fit_transform(data[num_features])
     methods = {
+        # Подставляем среднее всех известных значений соответствующего столбца.
         "среднее": SimpleImputer(strategy="mean"),
+        # Медиана меньше сдвигается из-за одной завышенной суммы.
         "медиана": SimpleImputer(strategy="median"),
+        # Для каждой пустоты используем значения k похожих строк.
         "KNNImputer": KNNImputer(n_neighbors=k),
+        # Предсказываем пропущенные поля по остальным, ограничивая число проходов.
         "IterativeImputer": IterativeImputer(random_state=SEED, max_iter=20),
     }
+    # Из словаря выбираем один способ и обучаем его на нормированных данных.
     imputer = methods[method].fit(scaled)
 
     def fill(part):
         """Сохраняет индекс, имена полей и исходные единицы измерения."""
+        # Применяем сохранённую шкалу и заполнение без повторного обучения.
         values = imputer.transform(scaler.transform(part[num_features]))
         return pd.DataFrame(
+            # Возвращаем значения из стандартной шкалы в исходные единицы и восстанавливаем индекс.
             scaler.inverse_transform(values), index=part.index, columns=num_features
         )
 
+    # Возвращаем саму функцию с сохранёнными параметрами для будущих таблиц.
     return fill
 ```
 
 ```python
 # Делим только train. У проверяемой части суммы должны быть известны до маскирования.
 fit_part, check_part = train_test_split(X_train, test_size=0.25, random_state=SEED)
+# Оставляем проверочные строки, для которых есть истинная сумма.
 check_part = check_part.dropna(subset=["amount"])
+# Копия защищает эталонные значения от последующего изменения.
 hidden = check_part.copy()
+# Скрываем весь проверяемый столбец, оставляя стаж доступным.
 hidden["amount"] = np.nan
 rows = []
+# Сравниваем способы на одной маске, меняя k только для соседей.
 for method, k in [
     ("среднее", 5),
     ("медиана", 5),
@@ -264,19 +292,25 @@ for method, k in [
     ("KNNImputer", 10),
     ("IterativeImputer", 5),
 ]:
+    # Оцениваем параметры заполнения без доступа к контрольным суммам.
     fill = fit_imputer(method, fit_part, k)
+    # Из восстановленной таблицы выбираем только проверяемое поле.
     restored = fill(hidden)["amount"]
     # Все методы получили одни и те же скрытые позиции.
     rows.append(
         [
             method,
+            # Число соседей имеет смысл лишь для KNN, в других строках оставляем пустую ячейку.
             k if method == "KNNImputer" else None,
+            # Усредняем абсолютную разницу между известными и восстановленными суммами.
             mean_absolute_error(check_part["amount"], restored),
+            # Проверяем, сохранился ли разброс после заполнения.
             restored.std(),
         ]
     )
 result = pd.DataFrame(
     rows, columns=["Метод", "k", "MAE", "Стандартное отклонение"]
+# Первой показываем минимальную ошибку восстановления.
 ).sort_values("MAE")
 display(result.round(2))
 print("Минимальная ошибка восстановления:", result.iloc[0]["Метод"])
@@ -350,14 +384,19 @@ def fit_bounds(X, method, z_threshold=3):
     """Вычисляет границы только по строкам обучения."""
     bounds = {}
     for col in num_features:
+        # Исключаем пустоты при вычислении границ конкретного признака.
         x = X[col].dropna()
         if method == "IQR":
+            # Находим 25-й и 75-й процентили непустых значений.
             q1, q3 = x.quantile([0.25, 0.75])
+            # Расширяем границы квартилей на полтора межквартильных размаха.
             margin = 1.5 * (q3 - q1)
+            # Расширяем квартильный интервал в обе стороны на рассчитанный отступ.
             bounds[col] = (q1 - margin, q3 + margin)
         elif method == "Z-score":
             # 3 стандартных отклонения уместны для примерно симметричных данных.
             margin = z_threshold * x.std()
+            # Строим симметричный интервал относительно среднего.
             bounds[col] = (x.mean() - margin, x.mean() + margin)
         else:
             raise ValueError(method)
@@ -367,8 +406,11 @@ def fit_bounds(X, method, z_threshold=3):
 def flag_outliers(X, bounds):
     """Возвращает маску по каждому признаку. NaN проверяется отдельно."""
     flags = {}
+    # Распаковываем имя поля и две ранее вычисленные границы.
     for col, (low, high) in bounds.items():
+        # Инвертируем проверку диапазона и исключаем из подозрительных все пропуски.
         flags[col] = X[col].notna() & ~X[col].between(low, high)
+    # Возвращаем отдельный флаг по каждому полю с исходными номерами строк.
     return pd.DataFrame(flags, index=X.index)
 ```
 
@@ -376,18 +418,25 @@ def flag_outliers(X, bounds):
 from sklearn.ensemble import IsolationForest
 
 for method in ["IQR", "Z-score"]:
+    # Для каждого способа заново вычисляем допустимые интервалы на обучении.
     bounds = fit_bounds(X_train, method)
+    # Сравниваем каждое значение со своей парой границ.
     flags = flag_outliers(X_train, bounds)
     print(method, flags.sum().to_dict())
+    # Оставляем строки, вышедшие за границы хотя бы по одному полю.
     display(X_train.loc[flags.any(axis=1)].head(3))
 
 # Альтернатива удалению — ограничение значений по границам train.
 low, high = fit_bounds(X_train, "IQR")["amount"]
+# Значения за пределами интервала заменяем ближайшей границей.
 clipped = X_train["amount"].clip(lower=low, upper=high)
 # IsolationForest видит сочетания полей. Короткий путь изоляции даёт подозрение на аномалию.
 detector = make_pipeline(SimpleImputer(strategy="median"), IsolationForest(random_state=SEED))
+# Обучаем детектор без передачи меток просрочки.
 detector.fit(X_train[num_features])
+# Чем меньше значение функции решения, тем необычнее строка для леса.
 risk = pd.Series(detector.decision_function(X_train[num_features]), index=X_train.index)
+# Выбираем три наименьших оценки нормальности и возвращаемся к исходным строкам.
 display(X_train.loc[risk.nsmallest(3).index])
 ```
 
@@ -485,10 +534,13 @@ from sklearn.compose import ColumnTransformer
 def make_encoder(name):
     """Создаёт новый кодировщик для конкретного опыта."""
     if name == "One-Hot":
+        # Получаем плотную таблицу индикаторов, неизвестные уровни кодируются нулями.
         return OneHotEncoder(handle_unknown="ignore", sparse_output=False)
     if name == "Ordinal":
+        # Резервируем −1 для значений, которых не было при обучении.
         return OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
     if name == "Target":
+        # Для двоичной цели при fit_transform строим кодировки на четырёх внутренних фолдах.
         return TargetEncoder(target_type="binary", cv=4, random_state=SEED)
     raise ValueError(name)
 
@@ -496,51 +548,70 @@ def make_encoder(name):
 def make_variant_preprocessing(variant, scaler_name, strategy="constant"):
     """Разделяет числа и категории. Каждая ветка обучается на своём наборе полей."""
     scalers = {
+        # Вычитаем среднее и делим на стандартное отклонение.
         "standard": StandardScaler(),
+        # Используем медиану и межквартильный размах для устойчивости к крайним значениям.
         "robust": RobustScaler(),
+        # Приводим обучающий диапазон каждого поля к интервалу от 0 до 1.
         "minmax": MinMaxScaler(),
     }
     numeric = make_pipeline(
+        # Сохраняем факт пропуска отдельным флагом перед масштабированием.
         SimpleImputer(strategy="median", add_indicator=True), scalers[scaler_name]
     )
     # None в демонстрационной таблице приводим к обычному NaN перед вызовом.
     filler = (
+        # У пропусков появится собственная категория unknown.
         SimpleImputer(strategy=strategy, fill_value="unknown")
         if strategy == "constant"
+        # При выборе моды используем наиболее частый известный город.
         else SimpleImputer(strategy=strategy)
     )
+    # Кодировщик получит категории уже после заполнения.
     categorical = make_pipeline(filler, make_encoder(variant))
     return ColumnTransformer(
+        # Обрабатываем две группы полей раздельно и объединяем полученные признаки.
         [("num", numeric, num_features), ("cat", categorical, cat_features)]
     )
 ```
 
 ```python
+# Приводим пустые значения Python к представлению пропуска, ожидаемому sklearn.
 X_train = X_train.fillna(np.nan)
+# Одинаковое зерно сохраняет состав четырёх фолдов для всех вариантов.
 cv = StratifiedKFold(n_splits=4, shuffle=True, random_state=SEED)
 
 
 def encoder_cv(name, scaler="standard", strategy="constant"):
     """Сравнивает обработку при неизменной логистической регрессии."""
+    # Собираем конкретную комбинацию кодирования, масштаба и заполнения.
     prep = make_variant_preprocessing(name, scaler, strategy)
+    # Фиксируем классификатор, чтобы сравнивать именно предобработку.
     model = make_pipeline(prep, LogisticRegression(max_iter=1500))
     scores = cross_val_score(
+        # Считаем F1 положительного класса и сразу сообщаем об ошибках обучения.
         model, X_train, y_train, cv=cv, scoring="f1", error_score="raise"
     )
+    # Возвращаем настройки вместе со средним F1 и разбросом по фолдам.
     return [name, scaler, strategy, scores.mean(), scores.std()]
 
 
+# Сначала меняем только способ представления категорий.
 rows = [encoder_cv(name) for name in ["One-Hot", "Ordinal", "Target"]]
 # Изменяем один фактор за раз относительно One-Hot + standard + unknown.
 rows.extend(
     [
+        # Проверяем устойчивую шкалу при прежнем кодировании.
         encoder_cv("One-Hot", "robust"),
+        # Проверяем шкалу от нуля до единицы при том же One-Hot.
         encoder_cv("One-Hot", "minmax"),
+        # Меняем отдельную категорию пропуска на самый частый город.
         encoder_cv("One-Hot", strategy="most_frequent"),
     ]
 )
 display(
     pd.DataFrame(rows, columns=["Код", "Шкала", "Пропуск", "F1", "Разброс"]).sort_values(
+        # Сначала выводим варианты с наибольшим средним F1.
         "F1", ascending=False
     )
 )
@@ -618,6 +689,7 @@ Count и Frequency Encoding присваивают число появлений
 ```python
 from catboost import CatBoostClassifier
 
+# Строим словарь частот городов с отдельным ключом для пропуска.
 counts = X_train["city"].fillna("unknown").value_counts()
 # Для незнакомого города частота равна нулю. Справочник строим на train.
 new = pd.Series(["Омск", "Казань", None]).fillna("unknown")
@@ -625,7 +697,9 @@ display(
     pd.DataFrame(
         {
             "город": new,
+            # Заменяем город числом появлений, а отсутствующий в словаре ключ нулём.
             "count": new.map(counts).fillna(0),
+            # Делим частоту на размер train и подставляем долю по названию города.
             "frequency": new.map(counts / len(X_train)).fillna(0),
         }
     )
@@ -635,6 +709,7 @@ display(
 def catboost_data(data):
     """CatBoost допускает NaN в числах, категориальные пропуски делаем явными."""
     result = data.copy()
+    # Заменяем пропуски до преобразования в строки, чтобы не получить категорию nan.
     result["city"] = result["city"].fillna("unknown").astype(str)
     return result
 
@@ -642,19 +717,28 @@ def catboost_data(data):
 from sklearn.metrics import f1_score
 
 scores = []
+# Готовим данные один раз, поскольку замена фиксированной строкой не зависит от статистики.
 data = catboost_data(X_train)
 # split возвращает позиции строк. У исходной таблицы сохранён старый индекс, поэтому нужен iloc.
 for train_idx, valid_idx in cv.split(data, y_train):
     model = CatBoostClassifier(
+        # Ограничиваем ансамбль шестьюдесятью последовательными шагами.
         iterations=60,
+        # Глубина определяет сложность разбиений каждого дерева.
         depth=4,
+        # Фиксируем случайность внутри CatBoost отдельно от разбиения.
         random_seed=SEED,
         verbose=False,
+        # Отключаем создание служебной папки catboost_info.
         allow_writing_files=False,
+        # Ограничиваем параллельную работу двумя потоками.
         thread_count=2,
     )
+    # Передаём названия категориальных полей, чтобы модель обработала их самостоятельно.
     model.fit(data.iloc[train_idx], y_train.iloc[train_idx], cat_features=cat_features)
+    # Предсказываем только для строк, оставленных вне текущего обучения.
     predicted = model.predict(data.iloc[valid_idx])
+    # Сохраняем F1 именно текущего фолда для оценки разброса.
     scores.append(f1_score(y_train.iloc[valid_idx], predicted))
 print("CatBoost, F1 по фолдам:", np.round(scores, 3), "среднее", round(np.mean(scores), 3))
 ```

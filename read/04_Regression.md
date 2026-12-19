@@ -52,8 +52,10 @@ from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 data, target = load_diabetes(return_X_y=True, as_frame=True, scaled=False)
 # Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Для непрерывного ответа используем случайное деление без стратификации.
     data, target, test_size=0.2, random_state=42
 )
+# На каждом из пяти проходов пятая часть служит проверкой.
 cv = KFold(5, shuffle=True, random_state=42)
 ```
 
@@ -66,20 +68,25 @@ def build_pipeline(model, scale):
     # Деревья используют порядок значений. Для них оставляем шаг масштаба пустым.
     scaler = StandardScaler() if scale else "passthrough"
     return Pipeline(
+        # Заполняем пропуски, применяем выбранный масштаб и передаём числа регрессору.
         [("fill", SimpleImputer(strategy="median")), ("scale", scaler), ("reg", model)]
     )
 
 
 def compare(name, model, params, scale=False):
     """Подбирает настройки на train и сохраняет лучший вариант для итоговой таблицы."""
+    # Создаём независимую цепочку для следующего кандидата.
     pipeline = build_pipeline(model, scale)
     # Например, max_depth превращается в reg__max_depth. reg — имя последнего шага.
     grid = {"reg__" + param: values for param, values in params.items()}
+    # Создаём поиск, который переберёт все комбинации заданной сетки.
     search = GridSearchCV(
+        # Отрицательная MAE позволяет поиску выбрать минимальную ошибку через максимум оценки.
         pipeline, grid, cv=cv, scoring="neg_mean_absolute_error", error_score="raise"
     )
     # Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
     search.fit(X_train, y_train)
+    # Сохраняем весь результат поиска для доступа к параметрам, оценкам и модели.
     runs[name] = search
     # Среднее сравниваем вместе с разбросом на разных фолдах.
     index = search.best_index_
@@ -171,7 +178,9 @@ Lasso MAE 44.9556 {'reg__alpha': 0.1}
 compare(
     "ElasticNet",
     ElasticNet(max_iter=20000),
+    # Перебираем общую силу штрафа и долю L1 независимо друг от друга.
     {"alpha": [0.1, 1, 5], "l1_ratio": [0.2, 0.8]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -207,8 +216,11 @@ Huber MAE 45.0519 {'reg__epsilon': 2}
 # Префикс ridge__ адресует внутреннюю регрессию. Код сравнения добавит внешний префикс reg__.
 compare(
     "Polynomial",
+    # Добавляем квадраты и произведения, затем выравниваем шкалы новых полей.
     make_pipeline(PolynomialFeatures(2, include_bias=False), StandardScaler(), Ridge()),
+    # Двойной префикс после сборки сетки направит alpha в Ridge вложенной цепочки.
     {"ridge__alpha": [10, 100, 1000]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -229,7 +241,9 @@ Polynomial MAE 46.3608 {'reg__ridge__alpha': 100}
 compare(
     "KNN",
     KNeighborsRegressor(),
+    # Сравниваем обычное среднее соседей со средним, взвешенным по расстоянию.
     {"n_neighbors": [5, 15, 35], "weights": ["uniform", "distance"]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -250,7 +264,9 @@ KNN MAE 47.5883 {'reg__n_neighbors': 15, 'reg__weights': 'distance'}
 compare(
     "SVR",
     SVR(),
+    # Меняем стоимость ошибки, ширину допустимого коридора и локальность ядра.
     {"C": [10, 100, 500], "epsilon": [5, 15], "gamma": ["scale", 0.01]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -271,7 +287,9 @@ SVR MAE 44.9418 {'reg__C': 100, 'reg__epsilon': 15, 'reg__gamma': 0.01}
 compare(
     "Tree",
     DecisionTreeRegressor(random_state=42),
+    # Ограничиваем глубину и минимальное число наблюдений для оценки среднего листа.
     {"max_depth": [3, 6], "min_samples_leaf": [5, 20]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -292,7 +310,9 @@ Tree MAE 51.4161 {'reg__max_depth': 6, 'reg__min_samples_leaf': 20}
 compare(
     "Forest",
     RandomForestRegressor(n_estimators=70, random_state=42),
+    # Для вещественного max_features единица означает все признаки, а не один столбец.
     {"min_samples_leaf": [2, 10], "max_features": [0.6, 1.0]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -312,8 +332,11 @@ Forest MAE 47.7586 {'reg__max_features': 1.0, 'reg__min_samples_leaf': 10}
 # Меньший шаг делает вклад очередного дерева слабее. Сравниваем настройки на тех же фолдах.
 compare(
     "Boosting",
+    # Ограничиваем каждое дерево двумя уровнями разбиений.
     GradientBoostingRegressor(max_depth=2, random_state=42),
+    # Подбираем совместно размер шага и число последовательных деревьев.
     {"learning_rate": [0.03, 0.1], "n_estimators": [50, 120]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -335,31 +358,45 @@ MAE — средний модуль ошибки, RMSE возвращает ко
 # Меняем знак ошибки перед сортировкой. Первая строка соответствует минимальной MAE.
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
+# Убираем минус у ошибки и сортируем от наименьшей MAE к наибольшей.
 scores = pd.Series({k: -r.best_score_ for k, r in runs.items()}).sort_values()
 display(scores)
+# По имени первой строки извлекаем уже обученную модель победителя.
 best = runs[scores.index[0]].best_estimator_
+# Применяем сохранённые преобразования и получаем один ответ на строку теста.
 pred = best.predict(X_test)
+# Положительное значение означает, что прогноз оказался ниже факта.
 err = y_test - pred
 print("Выбор", scores.index[0])
 print(
     "MAE",
+    # Усредняем модули отклонений, чтобы ошибки разных знаков не компенсировались.
     mean_absolute_error(y_test, pred),
     "RMSE",
+    # Корень возвращает среднюю квадратичную ошибку в единицы цели.
     np.sqrt(mean_squared_error(y_test, pred)),
     "R²",
+    # Сравниваем остаточный разброс с разбросом цели вокруг её среднего.
     r2_score(y_test, pred),
 )
 print("У 90% строк модуль ошибки не выше", err.abs().quantile(0.9))
+# Рядом показываем соответствие факту и структуру остатков.
 fig, ax = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
+# Прозрачность помогает увидеть места скопления точек.
 ax[0].scatter(y_test, pred, alpha=0.6)
+# На диагонали прогноз равен фактическому значению.
 ax[0].plot([y_test.min(), y_test.max()], [y_test.min(), y_test.max()], "k--")
 ax[0].set(xlabel="Факт", ylabel="Прогноз")
+# Ищем зависимость знака и разброса ошибки от величины прогноза.
 ax[1].scatter(pred, err, alpha=0.6)
+# Нулевая линия разделяет случаи завышения и занижения.
 ax[1].axhline(0, color="black")
 ax[1].set(xlabel="Прогноз", ylabel="Факт минус прогноз")
 plt.show()
 display(
+    # Сохраняем исходные индексы для поиска объектов с наибольшей ошибкой.
     pd.DataFrame({"факт": y_test, "прогноз": pred, "остаток": err}).loc[
+        # Находим индексы пяти самых больших отклонений независимо от знака.
         err.abs().nlargest(5).index
     ]
 )
@@ -450,11 +487,14 @@ MAE 41.58287431502587 RMSE 52.213188273123215 R² 0.4854399875564325
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.model_selection import cross_val_score
 
+# Фиксируем одну цепочку, чтобы менять только способ преобразования ответа.
 linear = make_pipeline(StandardScaler(), Ridge(alpha=10))
+# Перед обучением вычисляем log(1+y), а после прогноза возвращаем исходные единицы.
 logged = TransformedTargetRegressor(regressor=linear, func=np.log1p, inverse_func=np.expm1)
 for model in [linear, logged]:
     print(
         type(model).__name__,
+        # Меняем знак среднего результата CV, чтобы показать положительную MAE.
         -cross_val_score(
             model, X_train, y_train, cv=cv, scoring="neg_mean_absolute_error"
         ).mean(),

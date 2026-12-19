@@ -29,16 +29,21 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+# utf-8-sig убирает возможную метку BOM из начала первого заголовка.
 with Path("data.csv").open(encoding="utf-8-sig") as file:
     print(file.readline().strip())
 data = pd.read_csv(
+    # Указываем разделитель, сохраняем ID строкой и распознаём дополнительные обозначения пропусков.
     "data.csv", sep="$", dtype={"subj_id": "string"}, na_values=["?", "нет данных"]
 )
 labels = pd.read_csv("labels.csv")
+# До объединения проверяем длину и порядок индексов обеих таблиц.
 assert len(data) == len(labels) and data.index.equals(labels.index)
+# axis=1 добавляет столбцы справа, сопоставляя строки по индексу.
 df = pd.concat([data, labels], axis=1)
 print(df.shape)
 display(df[["time_s", "lw_x", "lw_y", "activity"]].sample(3, random_state=42))
+# Смотрим типы и количество непустых значений в каждом поле.
 df.info()
 ```
 
@@ -120,7 +125,9 @@ memory usage: 656.4+ KB
 # Один клиент может дать несколько событий. Проверка many_to_one запрещает повторы ключа в справочнике.
 events = pd.DataFrame({"id": ["01", "02", "01"], "value": [3, 7, 5]})
 people = pd.DataFrame({"id": ["02", "01"], "city": ["Омск", "Томск"]})
+# Левое соединение сохраняет события без пары, indicator показывает источник совпадения.
 joined = events.merge(people, on="id", how="left", validate="many_to_one", indicator=True)
+# Требуем, чтобы для каждого события нашлась запись справочника.
 assert joined._merge.eq("both").all()
 display(joined, joined.groupby("city").value.agg(["size", "mean", "median"]))
 ```
@@ -203,17 +210,23 @@ size считает все записи, count пропускает NaN. Уни�
 # Сравниваем число пустот и уникальных значений. Отдельно проверяем совпадение всех полей при разных ответах.
 audit = pd.DataFrame(
     {
+        # Выводим типы столбцов для поиска чисел, прочитанных как текст.
         "тип": df.dtypes,
+        # Сумма логических значений даёт количество пропусков в каждом поле.
         "пусто": df.isna().sum(),
+        # Среднее маски пропусков даёт долю, умножение на 100 переводит её в проценты.
         "доля %": df.isna().mean() * 100,
+        # Считаем разные значения без NaN, чтобы заметить константы и возможные ключи.
         "разных": df.nunique(),
     }
 )
 display(audit.sort_values("пусто", ascending=False))
 display(df.activity.value_counts(dropna=False, normalize=True))
+# keep=False показывает все экземпляры повтора, включая первый.
 display(df.loc[df.duplicated(keep=False), ["time_s", "lw_x", "lw_y", "activity"]])
 print(
     "Разные ответы на один набор полей:",
+    # Группируем одинаковые входы с учётом пустот и ищем группы с несколькими ответами.
     (df.groupby(list(data), dropna=False).activity.nunique() > 1).sum(),
 )
 ```
@@ -427,11 +440,16 @@ Name: proportion, dtype: float64
 ```python
 # Работаем с копией представления. Только так можно показать, какие строки потерялись при преобразовании.
 raw = pd.Series([" 12,5 ", "?", "—", "8", None])
+# Убираем пробелы, меняем запятую на точку, нераспознанные строки превращаем в NaN.
 numbers = pd.to_numeric(raw.str.strip().str.replace(",", ".", regex=False), errors="coerce")
+# Выводим значения, ставшие пропусками именно при преобразовании.
 display(raw[raw.notna() & numbers.isna()])
+# Явно задаём порядок дня, месяца и года, исключая неоднозначность дат.
 dates = pd.to_datetime(["31.12.2025", "01.01.2026"], format="%d.%m.%Y")
 print(dates.dayofweek, dates.month)
+# Удаляем пропущенные ответы и дубли. Копия позволяет безопасно менять столбцы.
 df = df.dropna(subset=["activity"]).drop_duplicates().copy()
+# Убираем пробелы по краям и приводим регистр к единому виду.
 df["activity"] = df.activity.str.strip().str.lower()
 ```
 
@@ -461,10 +479,13 @@ Index([2, 3], dtype='int32') Index([12, 1], dtype='int32')
 # Сначала покажем проблему случайного split, затем оставим в работе деление по участникам.
 from sklearn.model_selection import train_test_split, GroupShuffleSplit, TimeSeriesSplit
 
+# Нумеруем позиции строк независимо от пропусков в индексе после очистки.
 idx = np.arange(len(df))
+# Делим позиции с сохранением долей активностей для демонстрации случайного подхода.
 a, b = train_test_split(idx, test_size=0.2, stratify=df.activity, random_state=42)
 print(
     "При случайном делении общих людей:",
+    # Пересечение множеств показывает число людей, попавших в обе части.
     len(set(df.iloc[a].subj_id) & set(df.iloc[b].subj_id)),
 )
 ```
@@ -476,9 +497,12 @@ print(
 ```python
 # Заново получаем позиции строк с ограничением по людям. Валидация должна имитировать приход нового участника.
 a, b = next(
+    # Доля теста относится к людям, все строки одного человека переходят вместе.
     GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42).split(df, groups=df.subj_id)
 )
+# iloc выбирает по позиции, а copy отделяет полученные таблицы от исходной.
 X_train, X_test = df.iloc[a].copy(), df.iloc[b].copy()
+# При наличии хотя бы одного общего ID проверка прервёт выполнение.
 assert not set(X_train.subj_id) & set(X_test.subj_id)
 ```
 
@@ -509,9 +533,11 @@ for past, future in TimeSeriesSplit(3, gap=1).split(series):
 ```python
 # Квартили измеряем на X_train. Пустоты исключаем из подсчёта выбросов, иначе отрицание between пометит их.
 q1, q3 = X_train.lw_x.quantile([0.25, 0.75])
+# Расширяем границы квартилей на полтора межквартильных размаха.
 margin = 1.5 * (q3 - q1)
 print(X_train.lw_x.dropna().between(q1 - margin, q3 + margin).value_counts())
 for part in [X_train, X_test]:
+    # Считаем длину вектора ускорения. min_count=3 требует наличия всех трёх осей.
     part["norm"] = np.sqrt(part[["lw_x", "lw_y", "lw_z"]].pow(2).sum(axis=1, min_count=3))
 display(X_train.groupby("activity").norm.describe())
 ```
@@ -628,24 +654,33 @@ from sklearn.linear_model import LogisticRegression
 num = ["lw_x", "lw_y", "lw_z", "norm"]
 cat = ["gender"]
 numeric = make_pipeline(
+    # Добавляем индикаторы отсутствия и заполняем числовые пропуски медианой.
     SimpleImputer(strategy="median", add_indicator=True), StandardScaler()
 )
 categorical = make_pipeline(
+    # Сначала восстанавливаем категорию, затем создаём бинарные индикаторы.
     SimpleImputer(strategy="most_frequent"), OneHotEncoder(handle_unknown="ignore")
 )
+# Задаём отдельное преобразование для каждой группы столбцов.
 prep = ColumnTransformer(
+    # Третий элемент каждой тройки задаёт столбцы для соответствующей ветки.
     [("numbers", numeric, num), ("categories", categorical, cat)], remainder="drop"
 )
+# Преобразованная матрица становится входом логистической регрессии.
 pipe = make_pipeline(prep, LogisticRegression(max_iter=1000))
+# Передаём выбранные поля и метку отдельно, чтобы исключить утечку ответа.
 pipe.fit(X_train[num + cat], X_train.activity)
 # Проверяем новый уровень категории, который модель не встречала при обучении.
 example = X_test[num + cat].head(3).copy()
+# Подставляем значение, которого не было при обучении кодировщика.
 example["gender"] = "unknown"
 print(prep.get_feature_names_out())
 print(pipe.predict(example))
 order = OrdinalEncoder(
+    # Фиксируем смысловой порядок размеров и выделяем код −1 для новых значений.
     categories=[["S", "M", "L"]], handle_unknown="use_encoded_value", unknown_value=-1
 )
+# Запоминаем порядок размеров и проверяем кодирование незнакомого XL.
 print(order.fit([["S"], ["M"], ["L"]]).transform([["L"], ["XL"]]))
 ```
 

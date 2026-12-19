@@ -41,18 +41,25 @@ SEED = 42
 X, y = make_classification(
     n_samples=1200,
     n_features=8,
+    # Пять признаков участвуют в формировании сигнала напрямую.
     n_informative=5,
+    # Задаём приблизительные доли классов до случайного шума в метках.
     weights=[0.91, 0.09],
+    # Увеличиваем разделение центров классов в искусственных данных.
     class_sep=1.1,
     random_state=SEED,
 )
+# Создаём по одному именованному столбцу для каждого входа.
 df = pd.DataFrame(X, columns=[f"x{i}" for i in range(8)])
 df["class"] = y
 # Стратификация здесь допустима, поскольку заявки независимы.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Убираем правильный ответ из таблицы, которую увидит классификатор.
     df.drop(columns="class"),
     df["class"],
+    # Откладываем четверть заявок для однократной итоговой проверки.
     test_size=0.25,
+    # Сохраняем долю редких нарушений в обеих частях.
     stratify=df["class"],
     random_state=SEED,
 )
@@ -72,16 +79,22 @@ def scores_p(actual, predicted):
     # labels фиксирует порядок даже при отсутствии положительных прогнозов.
     tn, fp, fn, tp = confusion_matrix(actual, predicted, labels=[0, 1]).ravel()
     return {
+        # Из всех реальных нарушений считаем долю найденных.
         "Recall p": recall_score(actual, predicted, zero_division=0),
+        # Из всех тревог считаем долю подтверждённых. При отсутствии тревог возвращаем ноль.
         "Precision p": precision_score(actual, predicted, zero_division=0),
+        # Объединяем precision и recall гармоническим средним для класса 1.
         "F1 p": f1_score(actual, predicted, zero_division=0),
         "FN": fn,
         "FP": fp,
+        # По условию пропуск обходится в десять раз дороже ложной тревоги.
         "Стоимость": 10 * fn + fp,
     }
 
 
+# Базовая модель всегда отвечает наиболее частым классом.
 dummy = DummyClassifier(strategy="most_frequent")
+# Частоты классов определяем по обучающим меткам.
 dummy.fit(X_train, y_train)
 print("Accuracy константы на train:", dummy.score(X_train, y_train))
 display(pd.Series(scores_p(y_train, dummy.predict(X_train)), name="База").to_frame())
@@ -147,12 +160,15 @@ def make_classifier(name, params):
     if name == "LR":
         # Масштаб должен обучаться заново внутри каждого фолда.
         return make_pipeline(
+            # Сначала нормируем признаки, затем передаём выбранные настройки через распаковку словаря.
             StandardScaler(), LogisticRegression(max_iter=1500, random_state=SEED, **params)
         )
     if name == "RF":
+        # Число деревьев фиксируем, остальные настройки приходят из params.
         return RandomForestClassifier(n_estimators=80, random_state=SEED, n_jobs=2, **params)
     if name == "XGB":
         return XGBClassifier(
+            # logloss задаёт внутреннюю метрику бустинга. Сравнение моделей ниже идёт по AP.
             n_estimators=80, random_state=SEED, n_jobs=2, eval_metric="logloss", **params
         )
     raise ValueError(f"Неизвестная модель {name}")
@@ -160,6 +176,7 @@ def make_classifier(name, params):
 
 # Сохраняем позиции один раз. Каждый алгоритм встретит те же проверочные заявки.
 cv = StratifiedKFold(n_splits=4, shuffle=True, random_state=SEED)
+# Сохраняем пары индексов, чтобы все модели проверялись на одних и тех же заявках.
 folds = list(cv.split(X_train, y_train))
 ```
 
@@ -167,19 +184,26 @@ folds = list(cv.split(X_train, y_train))
 def score_folds(model_factory, folds):
     """Возвращает показатели обучения и проверки отдельно для каждого фолда."""
     rows = []
+    # Нумеруем фолды с единицы и извлекаем позиции обеих частей.
     for number, (train_idx, valid_idx) in enumerate(folds, 1):
         # В индексах DataFrame после split есть разрывы. iloc обращается по позиции.
         X_tr, X_va = X_train.iloc[train_idx], X_train.iloc[valid_idx]
+        # Теми же позициями выбираем ответы, сохраняя соответствие строк.
         y_tr, y_va = y_train.iloc[train_idx], y_train.iloc[valid_idx]
+        # Создаём чистую модель без параметров, выученных на предыдущем фолде.
         model = model_factory()
+        # Обучаемся только на текущей обучающей части.
         model.fit(X_tr, y_tr)
         # В этой задаче classes_ = [0,1]. Для строк проверьте номер нужного класса.
         prob = model.predict_proba(X_va)[:, 1]
         rows.append(
             {
                 "Фолд": number,
+                # AP на знакомых данных служит ориентиром для диагностики переобучения.
                 "AP train": average_precision_score(y_tr, model.predict_proba(X_tr)[:, 1]),
+                # AP на отложенных строках оценивает ранжирование без выбора порога.
                 "AP valid": average_precision_score(y_va, prob),
+                # Превращаем вероятности в решения и добавляем все поля словаря метрик.
                 **scores_p(y_va, prob >= 0.5),
             }
         )
@@ -190,9 +214,13 @@ def summarize_folds(scores):
     """Показывает среднее, разброс и разрыв между обучением и валидацией."""
     return pd.Series(
         {
+            # Усредняем оценки качества по проверочным частям.
             "AP": scores["AP valid"].mean(),
+            # Измеряем изменчивость результата между фолдами.
             "std": scores["AP valid"].std(),
+            # Большой положительный разрыв указывает на возможное переобучение.
             "разрыв": (scores["AP train"] - scores["AP valid"]).mean(),
+            # Усредняем суммарную стоимость ошибок одного фолда.
             "средняя цена": scores["Стоимость"].mean(),
         }
     )
@@ -200,13 +228,19 @@ def summarize_folds(scores):
 
 variants = {
     "LR": ("LR", {}),
+    # Повышаем вес редкого класса пропорционально обратной частоте.
     "LR с весами": ("LR", {"class_weight": "balanced"}),
+    # Запрещаем листья, построенные менее чем по трём объектам.
     "RF": ("RF", {"min_samples_leaf": 3}),
+    # Ограничиваем сложность деревьев и вклад каждого шага бустинга.
     "XGB": ("XGB", {"max_depth": 3, "learning_rate": 0.1}),
 }
 results = {}
+# Разделяем подпись эксперимента, имя алгоритма и его настройки.
 for label, (name, params) in variants.items():
+    # Передаём функцию создания модели. Она вызывается заново для каждого фолда.
     scores = score_folds(lambda: make_classifier(name, params), folds)
+    # Сохраняем сводку по названию варианта для последующего сравнения.
     results[label] = summarize_folds(scores)
 display(pd.DataFrame(results).T.sort_values("AP", ascending=False).round(3))
 ```
@@ -266,7 +300,9 @@ GridSearchCV удобен для нескольких известных ком�
 # Убираем служебные сообщения каждой пробы. Параметры и итоговые метрики останутся в study.
 import optuna
 
+# Показываем предупреждения и ошибки, пропуская служебный журнал проб.
 optuna.logging.set_verbosity(optuna.logging.WARNING)
+# Устанавливаем отдельный бюджет проб для каждого семейства.
 N_TRIALS = 8
 
 
@@ -274,17 +310,23 @@ def suggest_parameters(name, trial):
     """Логарифмический шаг для масштабов, целые значения для размеров дерева."""
     if name == "LR":
         return {
+            # Ищем силу регуляризации по порядкам величины, а не с равномерным шагом.
             "C": trial.suggest_float("C", 0.01, 30, log=True),
+            # Даём поиску выбор между одинаковыми и сбалансированными весами.
             "class_weight": trial.suggest_categorical("class_weight", [None, "balanced"]),
         }
     if name == "RF":
         return {
+            # Подбираем минимальное число примеров в листе леса.
             "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 12),
+            # Ограничиваем диапазон глубины деревьев леса.
             "max_depth": trial.suggest_int("max_depth", 3, 14),
         }
     if name == "XGB":
         return {
+            # Для последовательного бустинга проверяем более мелкие деревья.
             "max_depth": trial.suggest_int("max_depth", 2, 6),
+            # Настраиваем долю вклада очередного дерева на логарифмической шкале.
             "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.3, log=True),
         }
     raise ValueError(name)
@@ -295,32 +337,45 @@ def tune_pair(name):
     """Максимизирует средний AP на фиксированных фолдах."""
 
     def objective(trial):
+        # Получаем параметры только того семейства, которое сейчас настраиваем.
         params = suggest_parameters(name, trial)
+        # Передаём функцию создания модели. Она вызывается заново для каждого фолда.
         scores = score_folds(lambda: make_classifier(name, params), folds)
         # В историю заносим и разброс. Целевая функция возвращает одно число.
         trial.set_user_attr("std", float(scores["AP valid"].std()))
+        # Передаём поиску одно число для сравнения конфигураций.
         return scores["AP valid"].mean()
 
     study = optuna.create_study(
+        # Более высокий AP означает лучшее ранжирование.
         direction="maximize",
+        # Первые четыре пробы случайны, затем TPE учитывает предыдущие результаты.
         sampler=optuna.samplers.TPESampler(seed=SEED, n_startup_trials=4),
     )
+    # Вызываем целевую функцию в пределах заданного бюджета.
     study.optimize(objective, n_trials=N_TRIALS)
+    # Возвращаем историю проб вместе с лучшей конфигурацией.
     return study
 
 
+# Запускаем отдельный поиск для каждого семейства моделей.
 studies = {name: tune_pair(name) for name in ["LR", "RF", "XGB"]}
 # В общей таблице сохраняем и базовые модели. Плохой подбор не должен вытеснить хороший исходный вариант.
 summary = [
+    # Переносим исходные настройки и их оценки в общую таблицу сравнения.
     (label, name, params, results[label]["AP"]) for label, (name, params) in variants.items()
 ]
 for name, study in studies.items():
+    # Дописываем лучшую пробу соответствующего алгоритма.
     summary.append((name + " Optuna", name, study.best_params, study.best_value))
 table = pd.DataFrame(summary, columns=["Опыт", "Модель", "Настройки", "AP"]).sort_values(
+    # Первой ставим конфигурацию с максимальным средним AP.
     "AP", ascending=False
 )
 display(table)
+# Извлекаем строку победителя по позиции после сортировки.
 winner = table.iloc[0]
+# Создаём модель с найденными параметрами для подбора порога.
 best = make_classifier(winner["Модель"], winner["Настройки"])
 ```
 
@@ -397,13 +452,17 @@ best = make_classifier(winner["Модель"], winner["Настройки"])
 oof = cross_val_predict(best, X_train, y_train, cv=folds, method="predict_proba")[:, 1]
 # На сетке из 101 порога найдём компромисс между пропуском и ложной тревогой.
 costs = pd.DataFrame(
+    # Сравниваем вероятности с каждым порогом и записываем ошибки в отдельную строку.
     [{"Порог": t, **scores_p(y_train, oof >= t)} for t in np.linspace(0, 1, 101)]
 )
+# Находим индекс минимальной стоимости и берём порог из той же строки.
 threshold = costs.loc[costs["Стоимость"].idxmin(), "Порог"]
 display(costs.loc[costs["Порог"].isin([threshold, 0.5])])
 # Теперь один раз обучаем победителя на всех доступных обучающих строках.
 best.fit(X_train, y_train)
+# Извлекаем вероятность класса 1 для отложенных объектов.
 prob = best.predict_proba(X_test)[:, 1]
+# Применяем выбранную границу и превращаем True и False в 1 и 0.
 pred = (prob >= threshold).astype(int)
 display(pd.Series(scores_p(y_test, pred), name="Тест").to_frame())
 print("ROC-AUC", roc_auc_score(y_test, prob), "AP", average_precision_score(y_test, prob))
@@ -493,12 +552,14 @@ from sklearn.calibration import CalibrationDisplay
 
 # Диагональ означает совпадение вероятности с фактической долей событий в группе.
 CalibrationDisplay.from_predictions(
+    # Разбиваем прогнозы на пять групп примерно одинаковой численности.
     y_test, prob, n_bins=5, strategy="quantile", name=winner["Опыт"]
 )
 plt.show()
 print("Brier", brier_score_loss(y_test, prob))
 # Разбираем наиболее уверенные пропуски. Присваивание массива идёт по порядку X_test.
 errors = X_test.assign(actual=y_test, probability=prob, predicted=pred)
+# Отбираем пропущенные нарушения с самыми низкими оценками риска.
 display(errors.query("actual == 1 and predicted == 0").nsmallest(4, "probability"))
 ```
 
@@ -596,15 +657,20 @@ Brier — средняя квадратичная ошибка вероятно�
 ```python
 def top_metrics(actual, probability, k):
     """Оценивает первые k мест после сортировки по убыванию риска."""
+    # Проверяем размер списка и исключаем деление на ноль при отсутствии событий.
     if not 1 <= k <= len(actual) or np.sum(actual) == 0:
         raise ValueError("Проверьте размер списка и наличие событий")
     # Индексы после сортировки позиционные. Приводим Series к массиву перед выбором.
     idx = np.argsort(-np.asarray(probability), kind="stable")[:k]
+    # Складываем бинарные ответы выбранных заявок, получая число найденных нарушений.
     hits = np.asarray(actual)[idx].sum()
     return {
         "K": k,
+        # Считаем долю подтверждённых нарушений в выбранном списке.
         "Precision@K": hits / k,
+        # Делим число найденных нарушений на их общее количество.
         "Gain": hits / np.sum(actual),
+        # Сравниваем точность списка с частотой нарушений во всей выборке.
         "Lift": (hits / k) / np.mean(actual),
     }
 

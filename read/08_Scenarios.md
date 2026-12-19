@@ -38,18 +38,25 @@ from sklearn.model_selection import TimeSeriesSplit
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import RandomForestRegressor
 
+# Локальный генератор делает случайные данные повторяемыми при запуске с начала.
 rng = np.random.default_rng(SEED)
+# Создаём 210 последовательных календарных дней.
 dates = pd.date_range("2025-01-01", periods=210)
 df = pd.DataFrame(
     {
         "date": dates,
         "demand": 100
+        # Добавляем линейный рост спроса на 0,2 единицы в день.
         + 0.2 * np.arange(len(dates))
+        # Моделируем повторяющийся семидневный цикл с амплитудой 20.
         + 20 * np.sin(2 * np.pi * dates.dayofweek / 7)
+        # Добавляем независимый шум со стандартным отклонением 4.
         + rng.normal(0, 4, len(dates)),
     }
 )
+# Сортируем наблюдения по времени и используем дату как индекс.
 df = df.sort_values("date").set_index("date")
+# Проверяем отсутствие дублей и пропущенных дней до применения сдвигов.
 assert df.index.is_unique and pd.infer_freq(df.index) == "D"
 
 
@@ -58,13 +65,19 @@ def add_time_features(data):
     result = data.copy()
     # Сначала сдвигаем, затем усредняем. Иначе в среднее попадёт сам ответ.
     result["lag_1"] = result["demand"].shift(1)
+    # Берём тот же день недели из предыдущей недели.
     result["lag_7"] = result["demand"].shift(7)
+    # Усредняем семь уже известных дней, заканчивая вчерашним.
     result["mean_7"] = result["lag_1"].rolling(7).mean()
     # Пара синус-косинус сохраняет соседство воскресенья и понедельника.
     angle = 2 * np.pi * result.index.dayofweek / 7
+    # Первая координата циклического представления дня недели.
     result["sin"] = np.sin(angle)
+    # Вторая координата различает дни с одинаковым синусом.
     result["cos"] = np.cos(angle)
+    # Добавляем порядковый номер дня, чтобы модель могла описать тренд.
     result["day"] = np.arange(len(result))
+    # Убираем начальные даты, для которых ещё не накоплена история.
     return result.dropna()
 
 
@@ -130,14 +143,19 @@ display(data.head(3))
 </table>
 
 ```python
+# Исключаем текущий спрос из входов, оставляя только доступные признаки.
 X = data.drop(columns="demand")
 y = data["demand"]
 # Последние четыре недели имитируют последовательное внедрение.
 X_train, X_test = X.iloc[:-28], X.iloc[-28:]
+# Разделяем ответы на тех же календарных границах.
 y_train, y_test = y.iloc[:-28], y.iloc[-28:]
+# Четыре раза проверяем прогноз на следующих 21 сутках после обучения.
 cv = TimeSeriesSplit(n_splits=4, test_size=21)
 models = {
+    # Линейная модель получает стандартизованные признаки и L2-штраф.
     "Ridge": make_pipeline(StandardScaler(), Ridge(alpha=1)),
+    # Ограничиваем размер листьев, чтобы сгладить локальный прогноз леса.
     "Лес": RandomForestRegressor(n_estimators=80, min_samples_leaf=3, random_state=SEED),
 }
 errors = {}
@@ -148,17 +166,23 @@ for name, model in models.items():
     )
 errors["Неделю назад"] = np.array(
     [
+        # Измеряем ошибку переноса спроса недельной давности на текущие даты.
         mean_absolute_error(y_train.iloc[j], X_train.iloc[j]["lag_7"])
+        # Используем те же периоды проверки, что и у обучаемых моделей.
         for i, j in cv.split(X_train)
     ]
 )
 display(pd.DataFrame(errors).round(2))
+# Находим имя метода с наименьшей средней ошибкой.
 winner = pd.DataFrame(errors).mean().idxmin()
 if winner == "Неделю назад":
+    # Для сезонной базы достаточно взять уже рассчитанный недельный лаг.
     pred = X_test["lag_7"].to_numpy()
 else:
+    # Обучаем только выбранный метод на всей истории и прогнозируем последние даты.
     pred = models[winner].fit(X_train, y_train).predict(X_test)
 print("Выбран метод", winner, "MAE", mean_absolute_error(y_test, pred))
+# Совмещаем фактические и прогнозные значения на одной временной оси.
 pd.DataFrame({"Факт": y_test, "Прогноз": pred}).plot(figsize=(9, 3))
 plt.show()
 ```
@@ -212,15 +236,21 @@ plt.show()
 ```python
 def calculate_metrics_reg(actual, predicted, history, season=7):
     """Сравнивает ошибку с сезонной базой, оценённой только по прошлому."""
+    # Переходим к массивам для вычислений по позициям без выравнивания индексов pandas.
     actual, predicted = np.asarray(actual), np.asarray(predicted)
+    # Убираем знак ошибки для каждого наблюдения.
     error = np.abs(actual - predicted)
+    # Складываем модули факта и прогноза для симметричной нормировки.
     denominator = np.abs(actual) + np.abs(predicted)
     # Для двух нулей вклад в sMAPE считаем равным нулю. Здесь диапазон от 0 до 200%.
     smape = np.divide(2 * error, denominator, out=np.zeros(len(error)), where=denominator > 0)
+    # Вычисляем среднюю ошибку сезонного сдвига на истории обучения.
     scale = pd.Series(history).diff(season).abs().mean()
     return {
         "MAE": error.mean(),
+        # Переводим среднюю относительную ошибку в проценты.
         "sMAPE, %": 100 * smape.mean(),
+        # Делим MAE на ошибку базы. При нулевой шкале результат не определён.
         "MASE": error.mean() / scale if scale > 0 else np.nan,
     }
 
@@ -252,19 +282,28 @@ payload = [
         "events": [{"date": "2025-03-01", "sum": 50}, {"date": "2025-04-04", "sum": 90}],
     },
 ]
+# Разворачиваем каждое событие в строку и переносим туда ID из родительского объекта.
 events = pd.json_normalize(payload, record_path="events", meta=[["user", "id"]])
+# Переводим строки в даты для сравнения и вычисления интервалов.
 events["date"] = pd.to_datetime(events["date"])
+# Выстраиваем события каждого пользователя в хронологическом порядке.
 events = events.sort_values(["user.id", "date"])
 # Расход апреля недоступен при решении в начале апреля.
 past = events.loc[events["date"] < pd.Timestamp("2025-04-01")].copy()
+# Сдвигаем сумму внутри клиента, исключая перенос чужой покупки.
 past["previous"] = past.groupby("user.id")["sum"].shift(1)
+# Сворачиваем историю до одной строки на пользователя.
 summary = past.groupby("user.id").agg(
+    # Задаём имена агрегатов, исходные поля и функции для их вычисления.
     count=("sum", "size"), total=("sum", "sum"), average=("sum", "mean"), last=("date", "max")
 )
+# Находим число полных дней от последней операции до даты решения.
 summary["days_since"] = (pd.Timestamp("2025-04-01") - summary["last"]).dt.days
 # Левое соединение сохраняет клиентов без операций. Ноль операций и неизвестная средняя различаются.
 clients = pd.DataFrame({"user.id": ["01", "02", "03"]})
+# Сохраняем всех клиентов и запрещаем размножение строк при слиянии.
 result = clients.merge(summary, on="user.id", how="left", validate="one_to_one")
+# Для клиентов без операций обнуляем количество и сумму, сохраняя неизвестное среднее.
 result[["count", "total"]] = result[["count", "total"]].fillna(0)
 display(past, result)
 ```
@@ -374,16 +413,23 @@ texts = [
     "срок доставки",
     "перенос доставки",
 ]
+# Порядок меток должен совпадать с порядком текстов.
 labels = ["доступ"] * 6 + ["доставка"] * 6
+# Для каждого разбиения сохраняем соотношение тем обращений.
 cv = StratifiedKFold(3, shuffle=True, random_state=SEED)
 variants = {
+    # Учитываем отдельные слова и соседние пары слов.
     "слова": TfidfVectorizer(ngram_range=(1, 2)),
+    # Извлекаем фрагменты длиной от трёх до пяти символов внутри границ слов.
     "символы": TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5)),
 }
+# Сравниваем два представления одинаковых сообщений.
 for representation, vectorizer in variants.items():
+    # Для каждого представления по очереди проверяем три классификатора.
     for model in [LogisticRegression(), LinearSVC(), MultinomialNB()]:
         # cross_val_score клонирует цепочку перед каждым обучением.
         pipe = make_pipeline(vectorizer, model)
+        # Сравниваем качество с одинаковым весом обеих тем.
         scores = cross_val_score(pipe, texts, labels, cv=cv, scoring="f1_macro")
         print(representation, type(model).__name__, scores.round(2))
 ```
@@ -415,24 +461,35 @@ from sklearn.cluster import KMeans, AgglomerativeClustering, DBSCAN
 from sklearn.decomposition import PCA
 from sklearn.metrics import silhouette_score
 
+# Генерируем облака точек. Символом подчёркивания обозначаем неиспользуемые метки.
 X, _ = make_blobs(n_samples=240, n_features=4, centers=3, random_state=SEED)
 # Истинные метки генератора не участвуют ни в подборе, ни в оценке.
 Z = StandardScaler().fit_transform(X)
+# Для рисунка сохраняем две главные компоненты, сами группы строим в полном пространстве.
 points = PCA(n_components=2).fit_transform(Z)
 models = {
+    # Проверяем два центра, выбирая лучший результат из десяти инициализаций.
     "KMeans 2": KMeans(n_clusters=2, n_init=10, random_state=SEED),
+    # Меняем только число центров для проверки гипотезы о трёх группах.
     "KMeans 3": KMeans(n_clusters=3, n_init=10, random_state=SEED),
+    # Объединяем близкие группы до получения трёх кластеров.
     "Иерархия": AgglomerativeClustering(n_clusters=3),
+    # Радиус окрестности равен 0,55. Для ядра нужно пять точек, включая саму точку.
     "DBSCAN": DBSCAN(eps=0.55, min_samples=5),
 }
 fig, axes = plt.subplots(1, 4, figsize=(13, 3), layout="constrained")
+# Каждой модели сопоставляем отдельную область рисунка.
 for ax, (name, model) in zip(axes, models.items()):
+    # Обучаем алгоритм и получаем номера групп для исходных точек.
     labels = model.fit_predict(Z)
+    # Исключаем шум DBSCAN из расчёта силуэта.
     keep = labels != -1
+    # Считаем уникальные номера кластеров среди оставшихся объектов.
     k = len(set(labels[keep]))
     # Для одного кластера силуэт не определён. Шум учитываем отдельной долей.
     score = silhouette_score(Z[keep], labels[keep]) if 1 < k < keep.sum() else np.nan
     print(name, "групп", k, "силуэт", round(score, 3), "шум", round(1 - keep.mean(), 3))
+    # Координаты берём из проекции PCA, цвет определяется найденной группой.
     ax.scatter(points[:, 0], points[:, 1], c=labels, s=12)
     ax.set_title(name)
 plt.show()
@@ -464,11 +521,15 @@ from sklearn.svm import SVC
 digits = load_digits()
 # В наборе 8 на 8 пикселей со значениями от 0 до 16. Делитель задан форматом датчика.
 X = digits.images.reshape(len(digits.images), -1) / 16
+# Получаем признаки и ответы обеих частей одним согласованным разбиением.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Сохраняем доли всех десяти цифр при разделении.
     X, digits.target, stratify=digits.target, random_state=SEED
 )
 models = {
+    # Определяем цифру голосованием пяти ближайших изображений.
     "KNN": KNeighborsClassifier(n_neighbors=5),
+    # Выбираем число компонент по доле сохранённой дисперсии и обучаем SVM.
     "PCA + SVM": make_pipeline(PCA(n_components=0.95), SVC(C=5)),
 }
 for name, model in models.items():
@@ -490,17 +551,23 @@ PCA + SVM [0.993 0.987 0.996]
 ```python
 from sklearn.metrics import ndcg_score
 
+# В каждой строке задаём истинную полезность документов одного запроса.
 relevance = np.array([[0, 3, 1, 0], [0, 0, 2, 1]])
+# Записываем оценки модели в том же порядке документов, что и в эталоне.
 scores = np.array([[0.9, 0.8, 0.5, 0.1], [0.1, 0.2, 0.9, 0.4]])
+# Получаем позиции документов от максимального балла к минимальному отдельно по запросам.
 order = np.argsort(-scores, axis=1)
 # Сортировка своя для каждого запроса. Релевантным считаем любой положительный балл.
 ranked = np.take_along_axis(relevance, order, axis=1)
 reciprocal = []
 for row in ranked:
+    # Находим позиции всех документов с ненулевой полезностью.
     hits = np.flatnonzero(row > 0)
+    # Переводим индекс в ранг с единицы. Если совпадений нет, вклад равен нулю.
     reciprocal.append(1 / (hits[0] + 1) if len(hits) else 0)
 print("Порядок полезности", ranked)
 print("Precision@3", (ranked[:, :3] > 0).mean(), "MRR", np.mean(reciprocal))
+# Ограничиваем расчёт первыми тремя позициями каждого запроса.
 print("NDCG@3", ndcg_score(relevance, scores, k=3))
 ```
 

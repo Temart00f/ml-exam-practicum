@@ -49,12 +49,15 @@ from sklearn.naive_bayes import GaussianNB
 
 # Берём встроенный пример. Для своего файла подставьте таблицу без цели и отдельную серию ответов.
 data, target = make_classification(
+    # Задаём объём, размерность и количество информативных признаков искусственной задачи.
     n_samples=900, n_features=10, n_informative=6, weights=[0.85, 0.15], random_state=42
 )
 # Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Откладываем четверть примеров с сохранением долей положительного и отрицательного классов.
     data, target, stratify=target, test_size=0.25, random_state=42
 )
+# Каждый из четырёх фолдов сохраняет примерно те же пропорции классов.
 cv = StratifiedKFold(4, shuffle=True, random_state=42)
 ```
 
@@ -67,18 +70,22 @@ def build_pipeline(model, scale):
     # Деревья используют порядок значений. Для них оставляем шаг масштаба пустым.
     scaler = StandardScaler() if scale else "passthrough"
     return Pipeline(
+        # Медианы и параметры масштаба запоминаются до обучения последней модели.
         [("fill", SimpleImputer(strategy="median")), ("scale", scaler), ("clf", model)]
     )
 
 
 def compare(name, model, params, scale=False):
     """Подбирает настройки на train и сохраняет лучший вариант для итоговой таблицы."""
+    # Создаём независимую цепочку для следующего кандидата.
     pipeline = build_pipeline(model, scale)
     # Например, max_depth превращается в clf__max_depth. clf — имя последнего шага.
     grid = {"clf__" + param: values for param, values in params.items()}
+    # При ошибке обучения прерываем поиск, чтобы сразу увидеть проблемную настройку.
     search = GridSearchCV(pipeline, grid, cv=cv, scoring="f1_macro", error_score="raise")
     # Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
     search.fit(X_train, y_train)
+    # Сохраняем весь результат поиска для доступа к параметрам, оценкам и модели.
     runs[name] = search
     # Среднее сравниваем вместе с разбросом на разных фолдах.
     index = search.best_index_
@@ -108,8 +115,11 @@ print("Численность классов", np.bincount(y_train))
 # Сравниваем силу регуляризации и веса классов. Набор без весов оставляем контрольным.
 compare(
     "Logistic",
+    # Ограничиваем число итераций оптимизатора, а не количество объектов.
     LogisticRegression(max_iter=1500),
+    # Сравниваем штрафы и два варианта цены ошибки, включая обратные частоты классов.
     {"C": [0.1, 1, 10], "class_weight": [None, "balanced"]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -130,7 +140,9 @@ Logistic Macro F1 0.8511 {'clf__C': 10, 'clf__class_weight': None}
 compare(
     "KNN",
     KNeighborsClassifier(),
+    # Меняем размер окрестности, способ взвешивания и метрику расстояния.
     {"n_neighbors": [5, 15], "weights": ["uniform", "distance"], "p": [1, 2]},
+    # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
@@ -151,7 +163,9 @@ KNN Macro F1 0.8199 {'clf__n_neighbors': 5, 'clf__p': 2, 'clf__weights': 'unifor
 compare(
     "Tree",
     DecisionTreeClassifier(random_state=42),
+    # None снимает ограничение глубины, но минимальный размер листа продолжает действовать.
     {"max_depth": [3, 7, None], "min_samples_leaf": [2, 10]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -171,8 +185,11 @@ Tree Macro F1 0.7803 {'clf__max_depth': 7, 'clf__min_samples_leaf': 2}
 # Доли полей влияют на сходство деревьев. Фиксируем зерно, чтобы оно не менялось между вариантами.
 compare(
     "Forest",
+    # Фиксируем число деревьев и случайные выборы, пока меняем параметры разбиений.
     RandomForestClassifier(n_estimators=80, random_state=42),
+    # При каждом разбиении рассматриваем корень из числа признаков или 70% их количества.
     {"max_features": ["sqrt", 0.7], "min_samples_leaf": [1, 5]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -224,8 +241,11 @@ Bayes Macro F1 0.7916 {'clf__var_smoothing': 1e-09}
 # Меньший шаг делает вклад очередного дерева слабее. Сравниваем настройки на тех же фолдах.
 compare(
     "Boosting",
+    # Ограничиваем обучение восемьюдесятью этапами добавления деревьев.
     HistGradientBoostingClassifier(max_iter=80, random_state=42),
+    # Сравниваем силу каждого шага и предельное число листьев одного дерева.
     {"learning_rate": [0.05, 0.15], "max_leaf_nodes": [7, 15]},
+    # Оставляем исходные единицы признаков для алгоритма, которому не требуется нормировка.
     scale=False,
 )
 ```
@@ -253,15 +273,22 @@ from sklearn.metrics import (
     PrecisionRecallDisplay,
 )
 
+# Сортируем лучшие средние оценки семейств по убыванию F1.
 scores = pd.Series({k: r.best_score_ for k, r in runs.items()}).sort_values(ascending=False)
 display(scores)
+# По имени первой строки извлекаем уже обученную модель победителя.
 best = runs[scores.index[0]].best_estimator_
+# Применяем сохранённые преобразования и получаем один ответ на строку теста.
 pred = best.predict(X_test)
 print(classification_report(y_test, pred, zero_division=0))
 print("Balanced accuracy", balanced_accuracy_score(y_test, pred))
+# Выделяем отдельные оси для матрицы ошибок, ROC и PR.
 fig, ax = plt.subplots(1, 3, figsize=(14, 4), layout="constrained")
+# Считаем ошибки по готовым меткам. Строки показывают истину, столбцы — ответ.
 ConfusionMatrixDisplay.from_predictions(y_test, pred, ax=ax[0], colorbar=False)
+# По баллам модели строим зависимость полноты от доли ложных тревог.
 RocCurveDisplay.from_estimator(best, X_test, y_test, ax=ax[1], name="Модель")
+# Показываем, какой точностью положительных прогнозов оплачивается рост полноты.
 PrecisionRecallDisplay.from_estimator(best, X_test, y_test, ax=ax[2], name="Модель")
 plt.show()
 ```
@@ -309,14 +336,20 @@ ROC строится по TPR и FPR, PR показывает цену рост�
 from sklearn.model_selection import cross_val_predict
 from sklearn.metrics import precision_recall_curve, f1_score
 
+# Для опыта с порогом фиксируем одну модель и её предобработку.
 model = Pipeline([("scale", StandardScaler()), ("clf", LogisticRegression(max_iter=1000))])
+# Для каждой строки получаем вероятность класса 1 от модели, обученной без этой строки.
 oof = cross_val_predict(model, X_train, y_train, cv=cv, method="predict_proba")[:, 1]
+# Пересчитываем полноту и точность при разных порогах вероятности.
 precision, recall, thresholds = precision_recall_curve(y_train, oof)
 # Последняя точка PR-кривой не имеет порога. Исключим её при поиске максимума.
 f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-12)
+# Находим позицию максимума F1 без последней точки и берём порог с тем же индексом.
 threshold = thresholds[f1[:-1].argmax()]
+# После выбора порога заново обучаем модель на всей обучающей части.
 model.fit(X_train, y_train)
 print("Порядок классов", model.classes_)
+# Из двух столбцов вероятностей выбираем второй, соответствующий классу 1.
 prob = model.predict_proba(X_test)[:, 1]
 # Сравниваем стандартный порог с выбранным по обучающим прогнозам.
 for t in [0.5, threshold]:

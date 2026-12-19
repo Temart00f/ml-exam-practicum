@@ -23,6 +23,7 @@ from scipy import stats
 from sklearn.datasets import load_iris
 from sklearn.model_selection import train_test_split
 
+# Получаем признаки как DataFrame и цель как Series с общим индексом.
 X_train, y_train = load_iris(return_X_y=True, as_frame=True)
 X_train.columns = [
     "длина чашелистика",
@@ -30,7 +31,9 @@ X_train.columns = [
     "длина лепестка",
     "ширина лепестка",
 ]
+# Получаем признаки и ответы обеих частей одним согласованным разбиением.
 X_train, X_test, y_train, y_test = train_test_split(
+    # Сохраняем соотношение сортов цветов при случайном разбиении.
     X_train, y_train, stratify=y_train, random_state=42
 )
 display(X_train.describe().T, y_train.value_counts())
@@ -117,17 +120,23 @@ Name: count, dtype: int64
 ```python
 # Смотрим сразу на распределение, отдельные точки и корреляции. Буквы на карте идут в порядке столбцов.
 fig, ax = plt.subplots(1, 3, figsize=(13, 3), layout="constrained")
+# Делим диапазон третьего признака на 14 интервалов и считаем частоты.
 X_train.iloc[:, 2].hist(ax=ax[0], bins=14)
 ax[0].set_title("Длина лепестка, см")
+# Координаты задают два измерения цветка, цвет точки соответствует классу.
 ax[1].scatter(X_train.iloc[:, 2], X_train.iloc[:, 3], c=y_train, cmap="viridis")
 ax[1].set(xlabel="Длина, см", ylabel="Ширина, см")
+# Фиксируем шкалу корреляции для сопоставления положительных и отрицательных связей.
 im = ax[2].imshow(X_train.corr(), vmin=-1, vmax=1, cmap="coolwarm")
 ax[2].set(
+    # Привязываем короткие буквенные подписи к позициям четырёх признаков.
     xticks=range(4), yticks=range(4), xticklabels=list("ABCD"), yticklabels=list("ABCD")
 )
+# Добавляем легенду, переводящую цвет ячейки в коэффициент.
 fig.colorbar(im, ax=ax[2])
 plt.show()
 print(dict(zip("ABCD", X_train.columns)))
+# Меняем способ вычисления связи, сохраняя одну и ту же пару столбцов.
 for method in ["pearson", "spearman", "kendall"]:
     print(method, X_train.corr(method).iloc[2, 3].round(3))
 ```
@@ -148,10 +157,13 @@ kendall 0.811
 # Сравним известную квадратичную зависимость с её разрушенной копией. Перестановка сохраняет распределение цели.
 from sklearn.feature_selection import mutual_info_regression, f_regression
 
+# Создаём равномерную сетку, симметричную относительно нуля.
 u = np.linspace(-2, 2, 301)
+# Получаем точную нелинейную зависимость с одинаковыми ответами для противоположных входов.
 v = u**2
 print("Пирсон", stats.pearsonr(u, v).statistic)
 print("Линейный F", f_regression(u[:, None], v)[0])
+# Вторая попытка случайно переставляет ответы, разрушая связь с исходными входами.
 for target in [v, np.random.default_rng(42).permutation(v)]:
     print("MI", mutual_info_regression(u[:, None], target, random_state=42))
 ```
@@ -177,22 +189,33 @@ MI [0.00779049]
 # Одинаковая метка задаёт группу. Межгрупповую сумму квадратов делим на общий разброс для оценки размера эффекта.
 from sklearn.feature_selection import f_classif, mutual_info_classif
 
+# По позиции 2 выбираем третий столбец, сохраняя его индекс.
 x = X_train.iloc[:, 2]
 # Отбираем длины лепестков по маске каждого класса. Порядок задаётся sorted.
 groups = [x[y_train == label] for label in sorted(y_train.unique())]
+# Для каждой группы показываем медиану, квартили и крайние наблюдения.
 plt.boxplot(groups)
+# Позиции ящиков начинаются с единицы, а реальные коды классов могут начинаться с нуля.
 plt.xticks([1, 2, 3], sorted(y_train.unique()))
 plt.ylabel("Длина лепестка, см")
 plt.show()
+# Сопоставляем проверку равенства средних и ранговый тест независимых групп.
 print(stats.f_oneway(*groups), stats.kruskal(*groups))
+# equal_var=False разрешает группам иметь разные дисперсии.
 print("Уэлч для 1 и 2:", stats.ttest_ind(groups[1], groups[2], equal_var=False))
+# Взвешиваем квадрат отклонения каждой групповой средней числом объектов в группе.
 between = sum(len(g) * (g.mean() - x.mean()) ** 2 for g in groups)
+# Делим разброс между группами на полный разброс признака.
 print("η²", between / ((x - x.mean()) ** 2).sum())
+# Получаем по F-статистике и p-значению для каждого входного признака.
 f, p = f_classif(X_train, y_train)
 display(
     pd.DataFrame(
+        # Добавляем оценку взаимной информации, чувствительную и к нелинейным связям.
         {"F": f, "p": p, "MI": mutual_info_classif(X_train, y_train, random_state=42)},
+        # Имена признаков становятся подписями строк итоговой таблицы.
         index=X_train.columns,
+    # Выводим сверху поля с наибольшим отношением межгруппового разброса к внутригрупповому.
     ).sort_values("F", ascending=False)
 )
 ```
@@ -253,11 +276,15 @@ F_onewayResult(statistic=902.6911586292468, pvalue=1.4763230388815612e-68) Krusk
 ```python
 # Для критерия нужны количества. Доли вычисляем только после проверки, перед построением диаграммы.
 bins = pd.qcut(x, 3, labels=["короткий", "средний", "длинный"])
+# Считаем число наблюдений для каждого сочетания интервала и класса.
 counts = pd.crosstab(bins, y_train)
 display(counts)
+# Получаем статистику χ², p-значение, число степеней свободы и ожидаемые частоты.
 chi, p, dof, expected = stats.chi2_contingency(counts, correction=False)
+# Нормируем χ² на объём выборки и меньшую размерность таблицы для получения V Крамера.
 v = np.sqrt(chi / (counts.to_numpy().sum() * (min(counts.shape) - 1)))
 print("Минимум ожидаемых", expected.min(), "p", p, "V", v)
+# Делим каждую строку на её сумму, чтобы сравнить доли классов в разных интервалах.
 counts.div(counts.sum(axis=1), axis=0).plot.bar(stacked=True, rot=0, ylabel="Доля")
 plt.show()
 ```
@@ -324,19 +351,25 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GridSearchCV
 from sklearn.inspection import permutation_importance
 
+# В каждом фолде отбираем признаки по F, масштабируем и обучаем классификатор.
 pipe = make_pipeline(SelectKBest(f_classif), StandardScaler(), LogisticRegression())
+# Подбираем число лучших признаков. Вариант all служит контролем без отбора.
 search = GridSearchCV(pipe, {"selectkbest__k": [1, 2, 3, "all"]}, cv=4, scoring="f1_macro")
 # Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
 search.fit(X_train, y_train)
 print(search.best_params_, search.best_estimator_[0].get_feature_names_out())
 # Перемешиваем одно поле за раз. Остальные входы и веса модели фиксированы.
 imp = permutation_importance(
+    # Повторяем перестановку каждого поля несколько раз, измеряя изменение macro F1.
     search.best_estimator_, X_test, y_test, scoring="f1_macro", n_repeats=15, random_state=42
 )
 display(
     pd.DataFrame(
+        # Отдельно показываем среднее падение качества и его разброс между повторами.
         {"падение F1": imp.importances_mean, "разброс": imp.importances_std},
+        # Имена признаков становятся подписями строк итоговой таблицы.
         index=X_train.columns,
+    # Вверху будут признаки, перемешивание которых сильнее всего снижает F1.
     ).sort_values("падение F1", ascending=False)
 )
 ```
