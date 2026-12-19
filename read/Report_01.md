@@ -1,0 +1,1472 @@
+[← Все темы](../README.md) · [Ноутбук](../Report_01.ipynb)
+
+# Профиль активности · отчёт по модулям А, В и С
+**Задача.** Для каждой записи нового участника определить одно из четырёх состояний. Один человек может встретиться много раз. Единица прогноза — строка измерений.
+
+[А. Данные](#data) · [В. Зависимости и модели](#model) · [С. Приложение](#app)
+
+Запускайте сверху вниз из корня проекта. В имени отчёта 01 — пример номера рабочего места. Для повторной сборки С сначала установите зависимости из README.
+
+[А · 1.1. Как прочитать исходный файл](#s1) · [1.2. Структура и назначение полей](#s2) · [1.3–1.4. Состав выборки и разделение](#s3) · [1.5–1.6. Итог и архив А](#s4) · [В · 2.1–2.2. Какие датчики меняются вместе](#s5) · [2.3. Связь с классом](#s6) · [2.4. Поиск параметров](#s7) · [2.5. Проверка на отложенных участниках](#s8) · [2.6–2.7. Передача модели](#s9) · [С · 3.1. Приложение](#s10) · [3.2–3.3. Демонстрация и итоговая сдача](#s11)
+
+<a name="data"></a>
+
+<a name="s1"></a>
+
+## А · 1.1. Как прочитать исходный файл
+В первой строке виден разделитель `$`. У меток только один столбец, поэтому связь определяется порядком. Проверка длины обнаружит потерю строк, но перестановку без общего ключа обнаружить нельзя. Объединяем таблицы до сортировки и фильтрации. Готовый data_prep.csv оставляем резервом для самостоятельного старта В.
+
+```python
+from pathlib import Path
+from zipfile import ZipFile
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import joblib
+from sklearn.model_selection import GroupShuffleSplit, GroupKFold, GridSearchCV
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+
+for folder in ['A', 'B', 'C']:
+    Path(folder).mkdir(exist_ok=True)
+
+def archive(folder, names):
+    with ZipFile(Path(folder) / 'data.zip', 'w', compression=8) as z:
+        for name in names:
+            z.write(Path(folder) / name, name)
+
+raw = pd.read_csv('data.csv', sep='$')
+labels = pd.read_csv('labels.csv')
+assert len(raw) == len(labels) and labels.columns.tolist() == ['activity']
+df = raw.join(labels)
+print(df.shape, df.subj_id.nunique(), 'участника')
+display(df[['time_s','lw_x','lw_y','activity']].head(3), df.activity.value_counts())
+```
+
+```text
+(4000, 21) 32 участника
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>time_s</th>
+      <th>lw_x</th>
+      <th>lw_y</th>
+      <th>activity</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>1059.33</td>
+      <td>-0.941</td>
+      <td>0.168</td>
+      <td>driving</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>2192.85</td>
+      <td>-0.508</td>
+      <td>0.105</td>
+      <td>driving</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>2187.52</td>
+      <td>-0.641</td>
+      <td>-0.012</td>
+      <td>driving</td>
+    </tr>
+  </tbody>
+</table>
+
+```text
+activity
+driving               1000
+non-study activity    1000
+walking               1000
+descending stairs      500
+ascending stairs       500
+Name: count, dtype: int64
+```
+
+<a name="s2"></a>
+
+## 1.2. Структура и назначение полей
+DataFrame хранит числа и строки в отдельных столбцах. Из описанных в исследовании 200 человек здесь представлены 32. Частота исходных приборов 100 Гц не даёт оснований считать соседние строки непрерывным сигналом. Не строим разности между соседями. Время может выдавать порядок экспериментальных заданий, демография — личность участника. Для переноса используем только 12 осей. ID нужен для разделения и ответа.
+
+```python
+places = {'lw':'левое запястье', 'lh':'левое бедро',
+          'la':'левая лодыжка', 'ra':'правая лодыжка'}
+axes = {f'{p}_{a}': f'{place}, ускорение по {a.upper()}, g'
+        for p, place in places.items() for a in 'xyz'}
+features = list(axes)
+meaning = {'time_s':'секунды после запуска', **axes, 'subj_id':'код человека',
+           'gender':'пол', 'age':'возраст, лет', 'height_in':'рост, дюймы',
+           'weight_lbs':'масса, фунты', 'race':'группа по анкете',
+           'right_handed':'1 — правша, 0 — иначе', 'activity':'тип активности'}
+assert set(df) == set(meaning)
+display(pd.DataFrame({'описание':meaning, 'тип':df.dtypes, 'пусто':df.isna().sum()}))
+for c in ['gender', 'race', 'right_handed']:
+    print(c, df[c].unique())
+display(df.describe().T[['min','max']])
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>описание</th>
+      <th>тип</th>
+      <th>пусто</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>time_s</th>
+      <td>секунды после запуска</td>
+      <td>float64</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>lw_x</th>
+      <td>левое запястье, ускорение по X, g</td>
+      <td>float64</td>
+      <td>217</td>
+    </tr>
+    <tr>
+      <th>lw_y</th>
+      <td>левое запястье, ускорение по Y, g</td>
+      <td>float64</td>
+      <td>198</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>левое запястье, ускорение по Z, g</td>
+      <td>float64</td>
+      <td>181</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>левое бедро, ускорение по X, g</td>
+      <td>float64</td>
+      <td>226</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>левое бедро, ускорение по Y, g</td>
+      <td>float64</td>
+      <td>197</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>левое бедро, ускорение по Z, g</td>
+      <td>float64</td>
+      <td>186</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>левая лодыжка, ускорение по X, g</td>
+      <td>float64</td>
+      <td>195</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>левая лодыжка, ускорение по Y, g</td>
+      <td>float64</td>
+      <td>215</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>левая лодыжка, ускорение по Z, g</td>
+      <td>float64</td>
+      <td>197</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>правая лодыжка, ускорение по X, g</td>
+      <td>float64</td>
+      <td>187</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>правая лодыжка, ускорение по Y, g</td>
+      <td>float64</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>правая лодыжка, ускорение по Z, g</td>
+      <td>float64</td>
+      <td>182</td>
+    </tr>
+    <tr>
+      <th>subj_id</th>
+      <td>код человека</td>
+      <td>object</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>gender</th>
+      <td>пол</td>
+      <td>object</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>age</th>
+      <td>возраст, лет</td>
+      <td>int64</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>height_in</th>
+      <td>рост, дюймы</td>
+      <td>float64</td>
+      <td>167</td>
+    </tr>
+    <tr>
+      <th>weight_lbs</th>
+      <td>масса, фунты</td>
+      <td>float64</td>
+      <td>184</td>
+    </tr>
+    <tr>
+      <th>race</th>
+      <td>группа по анкете</td>
+      <td>object</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>right_handed</th>
+      <td>1 — правша, 0 — иначе</td>
+      <td>int64</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>activity</th>
+      <td>тип активности</td>
+      <td>object</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+
+```text
+gender ['male' 'female']
+race ['caucasian' 'asian' 'black']
+right_handed [1 0]
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>min</th>
+      <th>max</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>time_s</th>
+      <td>0.590</td>
+      <td>2678.550</td>
+    </tr>
+    <tr>
+      <th>lw_x</th>
+      <td>-2.082</td>
+      <td>1.762</td>
+    </tr>
+    <tr>
+      <th>lw_y</th>
+      <td>-3.055</td>
+      <td>1.488</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>-1.363</td>
+      <td>1.137</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>-1.016</td>
+      <td>1.328</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>-3.617</td>
+      <td>1.723</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>-1.313</td>
+      <td>1.055</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>-5.953</td>
+      <td>5.297</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>-0.945</td>
+      <td>4.699</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>-1.758</td>
+      <td>2.688</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>-4.855</td>
+      <td>6.594</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>-1.141</td>
+      <td>3.695</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>-2.211</td>
+      <td>2.723</td>
+    </tr>
+    <tr>
+      <th>age</th>
+      <td>23.000</td>
+      <td>54.000</td>
+    </tr>
+    <tr>
+      <th>height_in</th>
+      <td>58.000</td>
+      <td>76.000</td>
+    </tr>
+    <tr>
+      <th>weight_lbs</th>
+      <td>100.000</td>
+      <td>310.000</td>
+    </tr>
+    <tr>
+      <th>right_handed</th>
+      <td>0.000</td>
+      <td>1.000</td>
+    </tr>
+  </tbody>
+</table>
+
+<a name="s3"></a>
+
+## 1.3–1.4. Состав выборки и разделение
+Сначала применяем заданное условием исключение и удаляем точные повторы вместе с меткой. В CSV спуск записан как descending stairs. Это разрешает неоднозначность перевода в PDF. Прочие действия обозначим other. Проверяем словарь перед преобразованием, чтобы опечатка не стала новым классом.
+
+GroupShuffleSplit откладывает около 20% **людей**. Долю строк он не фиксирует. Каждый человек даёт серию похожих наблюдений, поэтому случайное деление строк может завысить качество. Фиксируем одно разбиение до подбора параметров.
+
+```python
+mapping = {'walking':'walking', 'descending stairs':'descending stairs',
+           'driving':'driving', 'non-study activity':'other'}
+assert df.activity.isin([*mapping, 'ascending stairs']).all()
+df = df.loc[df.activity != 'ascending stairs'].copy()
+print('Повторов:', df.duplicated().sum())
+df = df.drop_duplicates()
+df['activity'] = df.activity.map(mapping)
+df = df[['subj_id', *features, 'activity']].reset_index(drop=True)
+assert df.subj_id.notna().all()
+split = GroupShuffleSplit(n_splits=1, test_size=.2, random_state=42)
+i, j = next(split.split(df, groups=df.subj_id))
+train, test = df.iloc[i].copy(), df.iloc[j].copy()
+assert set(train.subj_id).isdisjoint(test.subj_id)
+print('Участники:', train.subj_id.nunique(), test.subj_id.nunique())
+display(pd.concat([part.activity.value_counts() for part in (train,test)],
+                  axis=1, keys=['train','test']))
+X, y, groups = train[features], train.activity, train.subj_id
+Xt, yt = test[features], test.activity
+```
+
+```text
+Повторов: 1
+Участники: 25 7
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>train</th>
+      <th>test</th>
+    </tr>
+    <tr>
+      <th>activity</th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>driving</th>
+      <td>779</td>
+      <td>220</td>
+    </tr>
+    <tr>
+      <th>walking</th>
+      <td>772</td>
+      <td>228</td>
+    </tr>
+    <tr>
+      <th>other</th>
+      <td>766</td>
+      <td>234</td>
+    </tr>
+    <tr>
+      <th>descending stairs</th>
+      <td>408</td>
+      <td>92</td>
+    </tr>
+  </tbody>
+</table>
+
+### Пропуски и крайние значения
+Пропуски роста и веса исчезают при отборе полей. Для каждой оси вычисляем медиану по обучающей части. Она устойчива к редким ударам. Границы Тьюки служат сигналом проверки. Ускорение при движении может выходить за ±1 g, а диапазон насыщения прибора здесь не задан. Сохраняем конечные экстремумы. Категории анкеты исключены, строковые классы sklearn обрабатывает напрямую.
+
+```python
+q1, q3 = X.quantile(.25), X.quantile(.75)
+gap = 1.5 * (q3 - q1)
+assert not np.isinf(df[features].to_numpy()).any()
+display(pd.DataFrame({'пропуски':X.isna().sum(), 'медиана':X.median(),
+                      'за границами':((X < q1-gap) | (X > q3+gap)).sum()}))
+fill = SimpleImputer(strategy='median').fit(X)
+def prepare(part):
+    result = part.copy()
+    result[features] = fill.transform(part[features])
+    assert not result.isna().any().any()
+    return result
+
+clean, holdout = prepare(train), prepare(test)
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>пропуски</th>
+      <th>медиана</th>
+      <th>за границами</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>lw_x</th>
+      <td>148</td>
+      <td>-0.523</td>
+      <td>3</td>
+    </tr>
+    <tr>
+      <th>lw_y</th>
+      <td>133</td>
+      <td>-0.455</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>116</td>
+      <td>-0.137</td>
+      <td>111</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>144</td>
+      <td>-0.094</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>129</td>
+      <td>-0.785</td>
+      <td>310</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>136</td>
+      <td>-0.387</td>
+      <td>48</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>143</td>
+      <td>0.105</td>
+      <td>369</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>148</td>
+      <td>1.008</td>
+      <td>327</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>132</td>
+      <td>0.094</td>
+      <td>390</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>139</td>
+      <td>-0.268</td>
+      <td>200</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>137</td>
+      <td>1.004</td>
+      <td>84</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>119</td>
+      <td>0.105</td>
+      <td>425</td>
+    </tr>
+  </tbody>
+</table>
+
+<a name="s4"></a>
+
+## 1.5–1.6. Итог и архив А
+Осталось 3 499 наблюдений. В A/data.zip помещаем train.csv и test.csv с ID, двенадцатью осями и activity. Таблица ниже описывает очищенный обучающий набор. Для валидации в В берём X с исходными пропусками, чтобы заново оценивать медианы внутри каждого разбиения.
+
+```python
+display(clean.describe(include='all').T, holdout.describe(include='all').T)
+for part, name in [(clean,'train'), (holdout,'test')]:
+    part.to_csv(f'A/{name}.csv', index=False)
+archive('A', ['train.csv','test.csv'])
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>count</th>
+      <th>unique</th>
+      <th>top</th>
+      <th>freq</th>
+      <th>mean</th>
+      <th>std</th>
+      <th>min</th>
+      <th>25%</th>
+      <th>50%</th>
+      <th>75%</th>
+      <th>max</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>subj_id</th>
+      <td>2725</td>
+      <td>25</td>
+      <td>id00b70b13</td>
+      <td>128</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+    </tr>
+    <tr>
+      <th>lw_x</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.513248</td>
+      <td>0.414845</td>
+      <td>-1.68</td>
+      <td>-0.887</td>
+      <td>-0.523</td>
+      <td>-0.172</td>
+      <td>1.414</td>
+    </tr>
+    <tr>
+      <th>lw_y</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.475993</td>
+      <td>0.732554</td>
+      <td>-2.844</td>
+      <td>-1.121</td>
+      <td>-0.455</td>
+      <td>0.246</td>
+      <td>1.488</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.172229</td>
+      <td>0.319406</td>
+      <td>-1.363</td>
+      <td>-0.324</td>
+      <td>-0.137</td>
+      <td>0.016</td>
+      <td>1.008</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.06771</td>
+      <td>0.3491</td>
+      <td>-1.016</td>
+      <td>-0.375</td>
+      <td>-0.094</td>
+      <td>0.164</td>
+      <td>1.035</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.844513</td>
+      <td>0.406512</td>
+      <td>-2.441</td>
+      <td>-0.992</td>
+      <td>-0.785</td>
+      <td>-0.68</td>
+      <td>1.723</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.361308</td>
+      <td>0.193257</td>
+      <td>-1.313</td>
+      <td>-0.469</td>
+      <td>-0.387</td>
+      <td>-0.25</td>
+      <td>1.055</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.009824</td>
+      <td>0.912051</td>
+      <td>-4.688</td>
+      <td>-0.105</td>
+      <td>0.105</td>
+      <td>0.359</td>
+      <td>5.297</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>1.165732</td>
+      <td>0.555063</td>
+      <td>-0.547</td>
+      <td>0.926</td>
+      <td>1.008</td>
+      <td>1.32</td>
+      <td>3.996</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>0.126708</td>
+      <td>0.326323</td>
+      <td>-1.758</td>
+      <td>0.016</td>
+      <td>0.094</td>
+      <td>0.203</td>
+      <td>1.992</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.183627</td>
+      <td>0.903153</td>
+      <td>-4.855</td>
+      <td>-0.773</td>
+      <td>-0.268</td>
+      <td>0.055</td>
+      <td>4.227</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>1.097492</td>
+      <td>0.66991</td>
+      <td>-0.832</td>
+      <td>0.617</td>
+      <td>1.004</td>
+      <td>1.406</td>
+      <td>3.414</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>2725.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>0.06909</td>
+      <td>0.40062</td>
+      <td>-2.184</td>
+      <td>-0.031</td>
+      <td>0.105</td>
+      <td>0.211</td>
+      <td>2.285</td>
+    </tr>
+    <tr>
+      <th>activity</th>
+      <td>2725</td>
+      <td>4</td>
+      <td>driving</td>
+      <td>779</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+    </tr>
+  </tbody>
+</table>
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>count</th>
+      <th>unique</th>
+      <th>top</th>
+      <th>freq</th>
+      <th>mean</th>
+      <th>std</th>
+      <th>min</th>
+      <th>25%</th>
+      <th>50%</th>
+      <th>75%</th>
+      <th>max</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>subj_id</th>
+      <td>774</td>
+      <td>7</td>
+      <td>idfc5f05e4</td>
+      <td>126</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+    </tr>
+    <tr>
+      <th>lw_x</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.521311</td>
+      <td>0.40864</td>
+      <td>-1.66</td>
+      <td>-0.879</td>
+      <td>-0.523</td>
+      <td>-0.173</td>
+      <td>0.852</td>
+    </tr>
+    <tr>
+      <th>lw_y</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.446809</td>
+      <td>0.714085</td>
+      <td>-2.352</td>
+      <td>-1.059</td>
+      <td>-0.455</td>
+      <td>0.253</td>
+      <td>0.965</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.173789</td>
+      <td>0.323931</td>
+      <td>-1.234</td>
+      <td>-0.309</td>
+      <td>-0.137</td>
+      <td>0.026</td>
+      <td>0.816</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.064187</td>
+      <td>0.346259</td>
+      <td>-0.852</td>
+      <td>-0.379</td>
+      <td>-0.094</td>
+      <td>0.144</td>
+      <td>1.328</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.827922</td>
+      <td>0.383468</td>
+      <td>-2.609</td>
+      <td>-0.972</td>
+      <td>-0.785</td>
+      <td>-0.664</td>
+      <td>0.234</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.362119</td>
+      <td>0.183858</td>
+      <td>-1.309</td>
+      <td>-0.469</td>
+      <td>-0.395</td>
+      <td>-0.246</td>
+      <td>0.219</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.010293</td>
+      <td>0.871534</td>
+      <td>-3.852</td>
+      <td>-0.111</td>
+      <td>0.105</td>
+      <td>0.331</td>
+      <td>5.125</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>1.166437</td>
+      <td>0.536993</td>
+      <td>-0.223</td>
+      <td>0.934</td>
+      <td>1.008</td>
+      <td>1.242</td>
+      <td>3.129</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>0.131953</td>
+      <td>0.322738</td>
+      <td>-1.262</td>
+      <td>0.02</td>
+      <td>0.094</td>
+      <td>0.215</td>
+      <td>1.82</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>-0.235066</td>
+      <td>0.83762</td>
+      <td>-3.941</td>
+      <td>-0.773</td>
+      <td>-0.268</td>
+      <td>0.03</td>
+      <td>4.367</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>1.049134</td>
+      <td>0.644234</td>
+      <td>-0.594</td>
+      <td>0.609</td>
+      <td>1.004</td>
+      <td>1.23825</td>
+      <td>3.148</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>774.0</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>0.083801</td>
+      <td>0.390969</td>
+      <td>-2.211</td>
+      <td>-0.019</td>
+      <td>0.105</td>
+      <td>0.206</td>
+      <td>1.727</td>
+    </tr>
+    <tr>
+      <th>activity</th>
+      <td>774</td>
+      <td>4</td>
+      <td>other</td>
+      <td>234</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+      <td>NaN</td>
+    </tr>
+  </tbody>
+</table>
+
+<a name="model"></a>
+
+<a name="s5"></a>
+
+## В · 2.1–2.2. Какие датчики меняются вместе
+Пирсон измеряет линейную связь и чувствителен к скачкам. Спирмен сравнивает ранги и улавливает монотонную кривую. Кендалл оценивает согласованность порядка пар с поправкой на совпадения. Используем одну шкалу цветов, диагональ исключаем из поиска. Коэффициенты разных методов могут отличаться по величине даже при одном направлении.
+
+```python
+Z = clean[features]
+fig, panels = plt.subplots(1,3,figsize=(14,4),layout='constrained')
+for ax, method in zip(panels, ['pearson','spearman','kendall']):
+    corr = Z.corr(method=method)
+    pic = ax.imshow(corr, cmap='RdBu_r', vmin=-1, vmax=1)
+    ax.set(xticks=range(12), yticks=range(12), title=method)
+    ax.set_xticklabels(features, rotation=90)
+    ax.set_yticklabels(features)
+    pairs = corr.where(np.triu(np.ones(corr.shape),1).astype(bool)).stack()
+    pair = pairs.abs().idxmax()
+    print(method, pair, round(pairs[pair],3))
+fig.colorbar(pic, ax=panels)
+plt.show()
+```
+
+```text
+pearson ('lw_x', 'lw_y') -0.547
+spearman ('lw_x', 'lw_y') -0.585
+kendall ('la_x', 'la_y') -0.396
+```
+
+![Результат 1](img/Report_01-1.png)
+
+### Вывод по парам
+У запястья X и Y растут в противоположных направлениях (−0,547 у Пирсона и −0,585 у Спирмена). Кендалл выделяет левую лодыжку X/Y (−0,396). Связь между осями ожидаема при изменении ориентации датчика. Оснований считать одну ось точной копией другой нет.
+
+<a name="s6"></a>
+
+## 2.3. Связь с классом
+ANOVA F сравнивает разброс средних между классами с разбросом внутри них. Взаимная информация (MI) реагирует также на изменение формы распределения. Класс номинальный, присваивать ему порядок для корреляции рискованно. Сравниваем места внутри рейтингов. Наблюдения одного человека зависимы, поэтому F здесь описательная оценка. Все оси оставляем для моделей, чтобы сохранить совместные эффекты.
+
+```python
+from sklearn.feature_selection import f_classif, mutual_info_classif
+scores = pd.DataFrame({'F':f_classif(Z,y)[0],
+                       'MI':mutual_info_classif(Z,y,random_state=42)}, index=features)
+scores.plot.bar(subplots=True, layout=(1,2), figsize=(10,3), legend=False)
+plt.tight_layout()
+plt.show()
+rank = scores.rank(ascending=False).mean(axis=1).sort_values()
+display(scores.assign(mean_rank=rank).loc[rank.index])
+display(Z.groupby(y)[rank.index[:3]].median())
+```
+
+![Результат 2](img/Report_01-2.png)
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>F</th>
+      <th>MI</th>
+      <th>mean_rank</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>lw_y</th>
+      <td>1357.357726</td>
+      <td>0.535765</td>
+      <td>1.0</td>
+    </tr>
+    <tr>
+      <th>lh_x</th>
+      <td>557.137076</td>
+      <td>0.412945</td>
+      <td>3.0</td>
+    </tr>
+    <tr>
+      <th>ra_y</th>
+      <td>252.912020</td>
+      <td>0.493538</td>
+      <td>3.0</td>
+    </tr>
+    <tr>
+      <th>ra_x</th>
+      <td>190.539660</td>
+      <td>0.475074</td>
+      <td>4.0</td>
+    </tr>
+    <tr>
+      <th>lw_x</th>
+      <td>386.056177</td>
+      <td>0.336542</td>
+      <td>4.5</td>
+    </tr>
+    <tr>
+      <th>la_y</th>
+      <td>126.735172</td>
+      <td>0.348636</td>
+      <td>5.5</td>
+    </tr>
+    <tr>
+      <th>lh_z</th>
+      <td>83.882663</td>
+      <td>0.298843</td>
+      <td>7.5</td>
+    </tr>
+    <tr>
+      <th>lh_y</th>
+      <td>37.671028</td>
+      <td>0.310870</td>
+      <td>8.5</td>
+    </tr>
+    <tr>
+      <th>la_x</th>
+      <td>67.243824</td>
+      <td>0.291919</td>
+      <td>8.5</td>
+    </tr>
+    <tr>
+      <th>lw_z</th>
+      <td>63.161088</td>
+      <td>0.243606</td>
+      <td>9.5</td>
+    </tr>
+    <tr>
+      <th>ra_z</th>
+      <td>25.326222</td>
+      <td>0.234303</td>
+      <td>11.0</td>
+    </tr>
+    <tr>
+      <th>la_z</th>
+      <td>9.024284</td>
+      <td>0.123981</td>
+      <td>12.0</td>
+    </tr>
+  </tbody>
+</table>
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>lw_y</th>
+      <th>lh_x</th>
+      <th>ra_y</th>
+    </tr>
+    <tr>
+      <th>activity</th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>descending stairs</th>
+      <td>-1.0200</td>
+      <td>-0.006</td>
+      <td>1.135</td>
+    </tr>
+    <tr>
+      <th>driving</th>
+      <td>0.2770</td>
+      <td>-0.434</td>
+      <td>0.609</td>
+    </tr>
+    <tr>
+      <th>other</th>
+      <td>-0.1955</td>
+      <td>0.000</td>
+      <td>1.023</td>
+    </tr>
+    <tr>
+      <th>walking</th>
+      <td>-1.1210</td>
+      <td>0.037</td>
+      <td>1.172</td>
+    </tr>
+  </tbody>
+</table>
+
+### Какие признаки выделяются
+lw_y лидирует по обоим критериям. При вождении медиана положительная (0,277 g), при ходьбе около −1,12 g. Следом идут lh_x и ra_y. По одному lw_y трудно разделить спуск и ходьбу, их медианы близки. Это объясняет интерес к сочетаниям осей. Статистическая связь сама по себе не доказывает причинность.
+
+<a name="s7"></a>
+
+## 2.4. Поиск параметров
+Логистическая регрессия задаёт линейный ориентир, RBF-SVM допускает изогнутые границы, случайный лес учитывает пороговые взаимодействия осей. Первым двум важен масштаб. C ослабляет регуляризацию при росте, gamma регулирует локальность SVM, глубина и размер листа ограничивают запоминание лесом.
+
+Четыре групповых фолда дают каждому обучающему участнику один выход на валидацию. Оптимизируем macro F1, поскольку спуск встречается вдвое реже. Для ROC у SVM достаточно непрерывных оценок decision_function.
+
+```python
+from sklearn.linear_model import LogisticRegression
+from sklearn.svm import SVC
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.dummy import DummyClassifier
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score, f1_score,
+                             classification_report, ConfusionMatrixDisplay, roc_curve, auc)
+from sklearn.utils.class_weight import compute_sample_weight
+
+models = {
+    'Logistic': (LogisticRegression(max_iter=1500), {'C':[.1,1,10]}),
+    'SVM': (SVC(random_state=42), {'C':[1,10], 'gamma':['scale',.03]}),
+    'Forest': (RandomForestClassifier(n_estimators=120,random_state=42),
+               {'max_depth':[10,None], 'min_samples_leaf':[1,4]})
+}
+fitted, results = {}, []
+for name, (model, grid) in models.items():
+    pipeline = Pipeline([('fill',SimpleImputer(strategy='median')),
+                         ('scale','passthrough' if name=='Forest' else StandardScaler()),
+                         ('model',model)])
+    search = GridSearchCV(pipeline, {'model__'+k:v for k,v in grid.items()},
+                          scoring='f1_macro', cv=GroupKFold(4), error_score='raise')
+    search.fit(X,y,groups=groups)
+    fitted[name] = search.best_estimator_
+    results.append([name, search.best_score_,
+                    search.cv_results_['std_test_score'][search.best_index_], search.best_params_])
+table = pd.DataFrame(results,columns=['model','F1 CV','std','params']).set_index('model')
+display(table)
+winner = table['F1 CV'].idxmax()
+best = fitted[winner]
+print('Выбор по CV:', winner, best)
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>F1 CV</th>
+      <th>std</th>
+      <th>params</th>
+    </tr>
+    <tr>
+      <th>model</th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>Logistic</th>
+      <td>0.660504</td>
+      <td>0.016552</td>
+      <td>{'model__C': 10}</td>
+    </tr>
+    <tr>
+      <th>SVM</th>
+      <td>0.868611</td>
+      <td>0.012485</td>
+      <td>{'model__C': 10, 'model__gamma': 'scale'}</td>
+    </tr>
+    <tr>
+      <th>Forest</th>
+      <td>0.881435</td>
+      <td>0.002840</td>
+      <td>{'model__max_depth': None, 'model__min_samples...</td>
+    </tr>
+  </tbody>
+</table>
+
+```text
+Выбор по CV: Forest Pipeline(steps=[('fill', SimpleImputer(strategy='median')),
+                ('scale', 'passthrough'),
+                ('model',
+                 RandomForestClassifier(n_estimators=120, random_state=42))])
+```
+
+<a name="s8"></a>
+
+## 2.5. Проверка на отложенных участниках
+Фиксируем выбор по CV и сравниваем все модели на тесте по условию. Повторный выбор по тесту сделал бы оценку оптимистичной. Термин weighted accuracy неоднозначен. Берём веса n/(K·nᵢ) по истинному классу каждой строки. Получаем среднюю полноту классов (balanced accuracy). При взвешивании полноты по численности получилась бы обычная accuracy. Показываем обе и два усреднения F1.
+
+```python
+weights = compute_sample_weight('balanced',yt)
+baseline = DummyClassifier(strategy='most_frequent').fit(X,y)
+rows = []
+for name, estimator in {'constant':baseline, **fitted}.items():
+    pred = estimator.predict(Xt)
+    wa = accuracy_score(yt,pred,sample_weight=weights)
+    assert np.isclose(wa,balanced_accuracy_score(yt,pred))
+    rows.append([name,accuracy_score(yt,pred),wa,f1_score(yt,pred,average='macro'),
+                 f1_score(yt,pred,average='weighted')])
+display(pd.DataFrame(rows,columns=['model','accuracy','weighted accuracy','macro F1','weighted F1']))
+pred = best.predict(Xt)
+print(classification_report(yt,pred,digits=3))
+ConfusionMatrixDisplay.from_predictions(yt,pred,xticks_rotation=30,cmap='Blues',colorbar=False)
+plt.show()
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>accuracy</th>
+      <th>weighted accuracy</th>
+      <th>macro F1</th>
+      <th>weighted F1</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>constant</td>
+      <td>0.284238</td>
+      <td>0.250000</td>
+      <td>0.110664</td>
+      <td>0.125820</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>Logistic</td>
+      <td>0.749354</td>
+      <td>0.665725</td>
+      <td>0.661641</td>
+      <td>0.731424</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>SVM</td>
+      <td>0.904393</td>
+      <td>0.898788</td>
+      <td>0.900189</td>
+      <td>0.903838</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Forest</td>
+      <td>0.900517</td>
+      <td>0.897361</td>
+      <td>0.899556</td>
+      <td>0.900194</td>
+    </tr>
+  </tbody>
+</table>
+
+```text
+precision    recall  f1-score   support
+
+descending stairs      0.909     0.870     0.889        92
+          driving      0.982     0.991     0.986       220
+            other      0.921     0.799     0.856       234
+          walking      0.812     0.930     0.867       228
+
+         accuracy                          0.901       774
+        macro avg      0.906     0.897     0.900       774
+     weighted avg      0.905     0.901     0.900       774
+```
+
+![Результат 3](img/Report_01-3.png)
+
+### ROC по схеме «один против остальных»
+Для каждого класса меняем порог оценки. По горизонтали доля ложных срабатываний среди остальных, по вертикали полнота. Берём непрерывный балл SVM или вероятность в порядке classes_. AUC оценивает ранжирование, ошибки при окончательном выборе класса видны в матрице выше.
+
+```python
+values = best.predict_proba(Xt) if hasattr(best,'predict_proba') else best.decision_function(Xt)
+for k, label in enumerate(best.classes_):
+    fp, tp, _ = roc_curve(yt == label, values[:,k])
+    plt.plot(fp,tp,label=f'{label} · {auc(fp,tp):.3f}')
+plt.plot([0,1],[0,1],'k--')
+plt.xlabel('FPR')
+plt.ylabel('TPR')
+plt.legend()
+plt.show()
+```
+
+![Результат 4](img/Report_01-4.png)
+
+### Интерпретация
+На 774 строках семи новых людей SVM имеет лучший тестовый macro F1 (0,9002), лес почти равен ему (0,8996). На четырёх фолдах лес набрал 0,8814 против 0,8686 у SVM. Для приложения оставляем лидера CV. По семи людям нельзя уверенно заключить, что разница устойчива.
+
+У леса полнота вождения 99,1%, прочей активности 79,9%. Из 234 прочих записей пропущено 47. У ходьбы высокая полнота при точности 81,2%, то есть модель часто относит к ходьбе другие движения. AUC вождения составляет 0,9998, спуска 0,9939, прочей активности 0,9675 и ходьбы 0,9647. Кривые выше диагонали показывают способность ранжировать даже при таких ошибках. Для следующей проверки полезно отдельно исследовать неоднородный класс other.
+
+<a name="s9"></a>
+
+## 2.6–2.7. Передача модели
+B/data.zip содержит те же подготовленные таблицы и model.joblib. Второй файл svm.joblib сохраняет лидера по тестовой таблице. В бинарном файле храним всю цепочку, включая заполнение пропусков. Загружаем только собственный доверенный файл в совместимом окружении. Для демонстрации берём по одной записи каждого класса из теста, исключаем ответы.
+
+```python
+joblib.dump(fitted['SVM'],'B/svm.joblib',compress=3)
+joblib.dump(best,'B/model.joblib',compress=3)
+assert np.array_equal(joblib.load('B/model.joblib').predict(Xt),pred)
+for name in ['train.csv','test.csv']:
+    Path('B',name).write_bytes(Path('A',name).read_bytes())
+archive('B',['train.csv','test.csv','model.joblib','svm.joblib'])
+test.groupby('activity').head(1).drop(columns='activity').to_csv('C/example.csv',index=False)
+```
+
+<a name="app"></a>
+
+<a name="s10"></a>
+
+## С · 3.1. Приложение
+Запуск из корня проекта в отдельном терминале — `python C/app.py`. Открываем http://127.0.0.1:5050, выбираем «Прогноз», загружаем C/example.csv и скачиваем prediction.csv. Для файла из архива запустите app.py рядом с model.joblib.
+
+Flask связывает адрес с функцией page. GET показывает форму, POST читает файл в память. В predict_csv порядок столбцов берём из feature_names_in_. Пропуск отдельной оси обрабатывает Pipeline. Строку без всех измерений отклоняем. ID читаем строкой для сохранения ведущих нулей. HTML выводит первые восемь ответов, ссылка содержит весь CSV. Полный код с разбором приведён в [05 · Приложение](05_App.md).
+
+```python
+from IPython.display import Image
+from shutil import copyfile
+copyfile('B/model.joblib','C/model.joblib')
+for number in range(1,5):
+    display(Image(filename=f'C/{number}.png',width=800))
+```
+
+![Результат 5](img/Report_01-5.png)
+
+![Результат 6](img/Report_01-6.png)
+
+![Результат 7](img/Report_01-7.png)
+
+![Результат 8](img/Report_01-8.png)
+
+### Проверяем результат и обработку ошибки
+В архиве есть результат реального скачивания для примера. Сравним с моделью по всем строкам, включая порядок. Проверим, что неполный набор столбцов вызывает понятную ошибку.
+
+```python
+from io import BytesIO
+from runpy import run_path
+service = run_path('C/app.py')
+client = service['app'].test_client()
+sample = pd.read_csv('C/example.csv')
+downloaded = pd.read_csv('C/prediction.csv')
+assert list(downloaded) == ['subj_id','predict']
+assert downloaded.subj_id.equals(sample.subj_id)
+assert np.array_equal(downloaded.predict, best.predict(sample[features]))
+response = client.post('/predict', data={'file':(BytesIO(b'subj_id\n1\n'),'bad.csv')})
+assert response.status_code == 400
+display(downloaded)
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>subj_id</th>
+      <th>predict</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>idfc5f05e4</td>
+      <td>driving</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>idc91a49d0</td>
+      <td>other</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>id86237981</td>
+      <td>other</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>id4ea159a8</td>
+      <td>descending stairs</td>
+    </tr>
+  </tbody>
+</table>
+
+<a name="s11"></a>
+
+## 3.2–3.3. Демонстрация и итоговая сдача
+Четыре снимка из браузера показывают приветствие, форму, выбранный файл и содержимое полученного CSV. При изменении приложения обновите 1.png–4.png в C. Добавляем каждый снимок целиком на слайд 16∶9.
+
+В C/data.zip войдут исходник, модель, зависимости, входной пример, скачанное заключение и презентация. Сервис возвращает одну метку на запись. Категории «подъём» у него нет, поэтому вход должен соответствовать четырём изученным классам.
+
+```python
+from pptx import Presentation
+from pptx.util import Inches
+deck = Presentation()
+deck.slide_width, deck.slide_height = Inches(13 + 1/3), Inches(7.5)
+for number in range(1,5):
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_picture(f'C/{number}.png',0,0,deck.slide_width,deck.slide_height)
+deck.save('C/demo.pptx')
+assert len(Presentation('C/demo.pptx').slides) == 4
+archive('C',['app.py','model.joblib','requirements.txt','example.csv','prediction.csv','demo.pptx'])
+for module in 'ABC':
+    with ZipFile(f'{module}/data.zip') as z:
+        assert z.testzip() is None
+        print(module, z.namelist())
+```
+
+```text
+A ['train.csv', 'test.csv']
+B ['train.csv', 'test.csv', 'model.joblib', 'svm.joblib']
+C ['app.py', 'model.joblib', 'requirements.txt', 'example.csv', 'prediction.csv', 'demo.pptx']
+```

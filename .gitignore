@@ -1,0 +1,10 @@
+/*.csv
+/*.pdf
+/A/
+/B/
+/C/*.csv
+/C/*.joblib
+/C/*.zip
+__pycache__/
+.ipynb_checkpoints/
+.venv/

@@ -1,0 +1,240 @@
+[← Все темы](../README.md) · [Ноутбук](../03_Classification.ipynb)
+
+# Классификация · от базовой модели до порога
+**Цель** — категория. Здесь редкий класс 1 означает событие, которое нужно обнаружить. Для нескольких классов смотрите также раздел 2.5 отчёта. Все алгоритмы и метрики — sklearn, таблицы — pandas.
+
+[Сравнение](#cv) · [Метрики](#metrics) · [Порог](#threshold)
+
+[Одинаковые условия для всех алгоритмов](#s1) · [Logistic · линейная граница](#s2) · [KNN · похожие объекты](#s3) · [Tree · правила](#s4) · [Forest · ансамбль деревьев](#s5) · [SVM · нелинейная граница](#s6) · [Bayes · вероятностная база](#s7) · [Boosting · последовательные деревья](#s8) · [Метрики и матрица ошибок](#s9) · [Как выбрать порог без утечки](#s10) · [Перенос на несколько классов](#s11)
+
+<a name="cv"></a>
+
+<a name="s1"></a>
+
+## Одинаковые условия для всех алгоритмов
+Генерируем независимые примеры, откладываем четверть. StratifiedKFold сохраняет пропорции классов. GridSearchCV перебирает все сочетания. Двойное подчёркивание связывает имя шага с параметром. refit=True по умолчанию переобучает лучшую конфигурацию на всём train. std — разброс по фолдам. У редкого класса должно хватать примеров на каждый фолд.
+
+```python
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.datasets import make_classification
+from sklearn.model_selection import train_test_split,StratifiedKFold,GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+from sklearn.svm import SVC
+from sklearn.naive_bayes import GaussianNB
+
+data,target = make_classification(n_samples=900,n_features=10,n_informative=6,
+                                  weights=[.85,.15],random_state=42)
+X,Xt,y,yt = train_test_split(data,target,stratify=target,test_size=.25,random_state=42)
+cv = StratifiedKFold(4,shuffle=True,random_state=42)
+runs = {}
+def compare(name,model,params,scale=False):
+    pipe = Pipeline([('fill',SimpleImputer(strategy='median')),
+                     ('scale',StandardScaler() if scale else 'passthrough'),('clf',model)])
+    search = GridSearchCV(pipe,{'clf__'+k:v for k,v in params.items()},
+                          cv=cv,scoring='f1_macro',error_score='raise')
+    search.fit(X,y)
+    runs[name] = search
+    print(name,round(search.best_score_,3),search.best_params_)
+
+compare('База',DummyClassifier(strategy='most_frequent'),{})
+print('Численность классов',np.bincount(y))
+```
+
+```text
+База 0.458 {}
+Численность классов [571 104]
+```
+
+<a name="s2"></a>
+
+## Logistic · линейная граница
+Логистическая регрессия переводит линейную сумму в вероятность через сигмоиду. Удобна для быстрого старта, текста и интерпретации. После стандартизации коэффициент показывает изменение логарифма шансов на одно стандартное отклонение при фиксированных остальных полях. Малый C сильнее сжимает веса. balanced увеличивает цену ошибок редкого класса, может ухудшить точность положительных прогнозов. При предупреждении о сходимости проверьте масштаб и max_iter.
+
+```python
+compare("Logistic", LogisticRegression(max_iter=1500),
+        {'C':[.1,1,10],'class_weight':[None,'balanced']}, scale=True)
+```
+
+```text
+Logistic 0.851 {'clf__C': 10, 'clf__class_weight': None}
+```
+
+<a name="s3"></a>
+
+## KNN · похожие объекты
+Класс выбирается голосами ближайших соседей. Подходит маленьким таблицам с осмысленной метрикой. Малое k чувствительно к шуму, большое размывает редкий класс. distance даёт больший вес ближним. p=1 — манхэттенское расстояние, p=2 — евклидово. Учитывайте размер самого маленького обучающего фолда. В высокой размерности расстояния становятся похожими.
+
+```python
+compare("KNN", KNeighborsClassifier(),
+        {'n_neighbors':[5,15],'weights':['uniform','distance'],'p':[1,2]}, scale=True)
+```
+
+```text
+KNN
+```
+
+```text
+0.82 {'clf__n_neighbors': 5, 'clf__p': 2, 'clf__weights': 'uniform'}
+```
+
+<a name="s4"></a>
+
+## Tree · правила
+Дерево выбирает порог, уменьшающий неоднородность дочерних узлов. Полезно, когда нужно объяснить решение цепочкой условий. max_depth ограничивает число уровней, min_samples_leaf защищает от листьев из единичных объектов. Глубокое дерево способно запомнить train. Масштаб не меняет порядок значений.
+
+```python
+compare("Tree", DecisionTreeClassifier(random_state=42),
+        {'max_depth':[3,7,None],'min_samples_leaf':[2,10]}, scale=False)
+```
+
+```text
+Tree 0.78 {'clf__max_depth': 7, 'clf__min_samples_leaf': 2}
+```
+
+<a name="s5"></a>
+
+## Forest · ансамбль деревьев
+Случайный лес усредняет вероятности деревьев, обученных на выборках с возвращением и случайных подмножествах признаков. Хороший ориентир для нелинейных таблиц. n_estimators повышает стабильность ценой времени и памяти. max_features управляет сходством деревьев. Встроенная важность может предпочитать признаки с большим числом порогов.
+
+```python
+compare("Forest", RandomForestClassifier(n_estimators=80,random_state=42),
+        {'max_features':['sqrt',.7],'min_samples_leaf':[1,5]}, scale=False)
+```
+
+```text
+Forest 0.833 {'clf__max_features': 'sqrt', 'clf__min_samples_leaf': 1}
+```
+
+<a name="s6"></a>
+
+## SVM · нелинейная граница
+SVC ищет широкий зазор между классами, RBF-ядро позволяет извилистую границу. Большой C сильнее штрафует ошибки, большая gamma сужает область влияния каждой точки. Их настраивают совместно после масштабирования. Для ROC подходит decision_function. На больших выборках ядровый метод дорог, для разреженного текста рассмотрите LinearSVC.
+
+```python
+compare("SVM", SVC(),
+        {'C':[.5,5,50],'gamma':['scale',.01,.1]}, scale=True)
+```
+
+```text
+SVM 0.863 {'clf__C': 50, 'clf__gamma': 0.01}
+```
+
+<a name="s7"></a>
+
+## Bayes · вероятностная база
+GaussianNB оценивает среднее и дисперсию признаков в каждом классе и предполагает условную независимость. Быстро обучается на небольших данных. Коррелирующие признаки могут сделать вероятности излишне уверенными. var_smoothing стабилизирует почти постоянные столбцы. Для неотрицательных счётчиков слов используйте MultinomialNB.
+
+```python
+compare("Bayes", GaussianNB(),
+        {'var_smoothing':[1e-9,1e-5]}, scale=False)
+```
+
+```text
+Bayes 0.792 {'clf__var_smoothing': 1e-09}
+```
+
+<a name="s8"></a>
+
+## Boosting · последовательные деревья
+Каждый этап приближает направление уменьшения функции потерь. Полезен для сложных сочетаний табличных признаков. Малый learning_rate обычно требует большего max_iter. Ограничивайте max_leaf_nodes и повышайте l2_regularization при переобучении. Гистограммная реализация умеет обрабатывать NaN, общий пример использует одну политику заполнения.
+
+```python
+compare("Boosting", HistGradientBoostingClassifier(max_iter=80,random_state=42),
+        {'learning_rate':[.05,.15],'max_leaf_nodes':[7,15]}, scale=False)
+```
+
+```text
+Boosting 0.861 {'clf__learning_rate': 0.05, 'clf__max_leaf_nodes': 7}
+```
+
+<a name="metrics"></a>
+
+<a name="s9"></a>
+
+## Метрики и матрица ошибок
+Строки матрицы — истина, столбцы — прогноз. Для класса 1 precision = TP/(TP+FP) отвечает на вопрос, какая доля тревог оправдалась. Recall = TP/(TP+FN) показывает долю найденных событий. F1 — гармоническое среднее, падает при провале любой из двух величин. При дорогих пропусках смотрите recall или F2. Macro даёт равный вес каждому классу, weighted учитывает численность. Micro при одной метке на строку и полном наборе классов совпадает с accuracy. Balanced accuracy усредняет полноту по классам.
+
+```python
+from sklearn.metrics import (classification_report,ConfusionMatrixDisplay,
+                             balanced_accuracy_score, RocCurveDisplay, PrecisionRecallDisplay)
+scores = pd.Series({k:r.best_score_ for k,r in runs.items()}).sort_values(ascending=False)
+display(scores)
+best = runs[scores.index[0]].best_estimator_
+pred = best.predict(Xt)
+print(classification_report(yt,pred,zero_division=0))
+print('Balanced accuracy',balanced_accuracy_score(yt,pred))
+fig,ax = plt.subplots(1,3,figsize=(14,4),layout='constrained')
+ConfusionMatrixDisplay.from_predictions(yt,pred,ax=ax[0],colorbar=False)
+RocCurveDisplay.from_estimator(best,Xt,yt,ax=ax[1],name='Модель')
+PrecisionRecallDisplay.from_estimator(best,Xt,yt,ax=ax[2],name='Модель')
+plt.show()
+```
+
+```text
+SVM         0.863118
+Boosting    0.861301
+Logistic    0.851130
+Forest      0.833144
+KNN         0.819853
+Bayes       0.791593
+Tree        0.780298
+База        0.458266
+dtype: float64
+```
+
+```text
+precision    recall  f1-score   support
+
+           0       0.95      1.00      0.97       190
+           1       1.00      0.71      0.83        35
+
+    accuracy                           0.96       225
+   macro avg       0.97      0.86      0.90       225
+weighted avg       0.96      0.96      0.95       225
+
+Balanced accuracy 0.8571428571428572
+```
+
+![Результат 1](img/03_Classification-1.png)
+
+<a name="threshold"></a>
+
+<a name="s10"></a>
+
+## Как выбрать порог без утечки
+ROC строится по TPR и FPR, PR показывает цену роста полноты в терминах precision. При редких событиях сравнивайте average precision с долей положительных. AUC не гарантирует калибровку вероятностей. Для отдельного опыта заранее фиксируем логистическую модель. cross_val_predict даёт каждой строке оценку от модели, которая её не видела. Последней паре precision и recall порог не соответствует. Для строгой оценки одновременного выбора модели и порога понадобится вложенная CV или свежая выборка.
+
+```python
+from sklearn.model_selection import cross_val_predict
+from sklearn.metrics import precision_recall_curve,f1_score
+model = Pipeline([('scale',StandardScaler()),('clf',LogisticRegression(max_iter=1000))])
+oof = cross_val_predict(model,X,y,cv=cv,method='predict_proba')[:,1]
+precision,recall,thresholds = precision_recall_curve(y,oof)
+f1 = 2*precision*recall/np.maximum(precision+recall,1e-12)
+threshold = thresholds[f1[:-1].argmax()]
+model.fit(X,y)
+print('Порядок классов',model.classes_)
+prob = model.predict_proba(Xt)[:,1]
+for t in [.5,threshold]:
+    print('Порог',round(t,3),'F1 класса 1',round(f1_score(yt,prob>=t),3))
+```
+
+```text
+Порядок классов [0 1]
+Порог 0.5 F1 класса 1 0.73
+Порог 0.451 F1 класса 1 0.719
+```
+
+<a name="s11"></a>
+
+## Перенос на несколько классов
+Для строковых ответов указывайте pos_label в бинарных метриках. В многоклассовой задаче используйте average='macro' или 'weighted'. Для roc_auc_score с multi_class='ovr' передайте матрицу вероятностей с суммой 1 по строкам в порядке классов. Если доступны только баллы, стройте отдельную бинарную кривую для каждого класса, как в Report_01. Не применяйте SMOTE до деления выборки. Ресемплинг допустим только внутри обучающего фолда.
