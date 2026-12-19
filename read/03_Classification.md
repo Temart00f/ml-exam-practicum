@@ -27,7 +27,7 @@
 
 
 ## Одинаковые условия для всех алгоритмов
-Генерируем независимые примеры, откладываем четверть. StratifiedKFold сохраняет пропорции классов. GridSearchCV перебирает все сочетания. Двойное подчёркивание связывает имя шага с параметром. refit=True по умолчанию переобучает лучшую конфигурацию на всём train. std — разброс по фолдам. У редкого класса должно хватать примеров на каждый фолд.
+Генерируем независимые примеры, откладываем четверть. StratifiedKFold сохраняет пропорции классов. ParameterGrid перечисляет сочетания настроек. Сами обучаем модель на каждом фолде и записываем разброс оценок. У редкого класса должно хватать примеров на каждый фолд.
 
 Создаём 900 примеров с известными ответами. Класс 1 встречается реже. Это похоже на задачу поиска брака, где большинство изделий исправны.
 
@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from sklearn.datasets import make_classification
-from sklearn.model_selection import train_test_split, StratifiedKFold, GridSearchCV
+from sklearn.model_selection import train_test_split, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.impute import SimpleImputer
@@ -66,35 +66,71 @@ cv = StratifiedKFold(4, shuffle=True, random_state=42)
 Функция compare берёт одну модель и список настроек. Для каждой комбинации она несколько раз учится и проверяет себя на разных частях данных. В runs остаются результаты, чтобы позже сравнить все модели одной таблицей.
 
 ```python
+from sklearn.base import clone
+from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import f1_score, mean_absolute_error
+from time import perf_counter
+
+def prepare_variant_folds(preprocessing):
+    """Готовим вопросы и ответы отдельно для каждой части."""
+    prepared = []
+    for i, j in cv.split(X_train, y_train):
+        # clone даёт чистую копию без медиан и средних прошлой проверки.
+        base = clone(preprocessing)
+        A = base.fit_transform(X_train.iloc[i], y_train.iloc[i])
+        B = base.transform(X_train.iloc[j])
+        prepared.append((A, B, y_train.iloc[i], y_train.iloc[j]))
+    return prepared
+
+
+def score_folds(model_factory, folds):
+    """Каждый раз обучаем новую модель на A и проверяем на B."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory().fit(A, y_tr)
+        elapsed = perf_counter() - started
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, METRIC: measure(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
+
+
+def summarize_folds(scores):
+    """Среднее показывает качество, а σ — насколько оно меняется между проверками."""
+    return {METRIC: scores[METRIC].mean(), "σ": scores[METRIC].std(ddof=0)}
+
+METRIC = "F1 macro"
+def measure(actual, predicted):
+    return f1_score(actual, predicted, average="macro")
+
+# У массива нет iloc, поэтому даём строкам индексы pandas.
+X_train, X_test = pd.DataFrame(X_train), pd.DataFrame(X_test)
+y_train, y_test = pd.Series(y_train), pd.Series(y_test)
+
+def make_variant_preprocessing(scale):
+    # Для деревьев оставляем исходный масштаб чисел.
+    scaler = StandardScaler() if scale else "passthrough"
+    return Pipeline([("fill", SimpleImputer(strategy="median")), ("scale", scaler)])
+
+
+model_folds = {scale: prepare_variant_folds(make_variant_preprocessing(scale))
+               for scale in [True, False]}
 runs = {}
 
 
-def build_pipeline(model, scale):
-    """Собирает преобразования заново для каждой конфигурации."""
-    # Если scale=True, выравниваем масштаб чисел. Иначе просто передаём таблицу дальше.
-    scaler = StandardScaler() if scale else "passthrough"
-    return Pipeline(
-        # Медианы и параметры масштаба запоминаются до обучения последней модели.
-        [("fill", SimpleImputer(strategy="median")), ("scale", scaler), ("clf", model)]
-    )
-
-
 def compare(name, model, params, scale=False):
-    """Подбирает настройки на train и сохраняет лучший вариант для итоговой таблицы."""
-    # Создаём независимую цепочку для следующего кандидата.
-    pipeline = build_pipeline(model, scale)
-    # Например, max_depth превращается в clf__max_depth. clf — имя последнего шага.
-    grid = {"clf__" + param: values for param, values in params.items()}
-    # Создаём объект поиска. Сам перебор начнётся только при вызове fit.
-    search = GridSearchCV(pipeline, grid, cv=cv, scoring="f1_macro", error_score="raise")
-    # Пробуем настройки на учебных строках. Лучший вариант автоматически обучается ещё раз на всей учебной части.
-    search.fit(X_train, y_train)
-    # Сохраняем результат под названием модели. Так после цикла можно вернуться к любому варианту.
-    runs[name] = search
-    # Это номер строки в таблице испытаний. По нему найдём разброс оценок именно лучшего варианта.
-    index = search.best_index_
-    print(name, "Macro F1", round(search.best_score_, 4), search.best_params_)
-    print("Разброс", round(search.cv_results_["std_test_score"][index], 4))
+    # Для каждого сочетания настроек используем те же проверочные строки.
+    rows = []
+    for settings in ParameterGrid(params):
+        scores = score_folds(lambda: clone(model).set_params(**settings), model_folds[scale])
+        rows.append({"Параметры": settings, **summarize_folds(scores)})
+    table = pd.DataFrame(rows).sort_values(METRIC, ascending=METRIC == "MAE", kind="stable")
+    winner = table.iloc[0]
+    # Пока сохраняем только настройки. На всех строках обучим победителя один раз.
+    runs[name] = {METRIC: winner[METRIC], "scale": scale,
+                  "model": clone(model).set_params(**winner["Параметры"])}
+    display(table.round(4))
+
 ```
 
 Начинаем с самого простого правила — всегда выбирать самый частый класс. Если сложная модель даёт такой же результат, стоит проверить признаки и обучение.
@@ -105,9 +141,26 @@ compare("База", DummyClassifier(strategy="most_frequent"), {})
 print("Численность классов", np.bincount(y_train))
 ```
 
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{}</td>
+      <td>0.4583</td>
+      <td>0.0001</td>
+    </tr>
+  </tbody>
+</table>
+
 ```text
-База Macro F1 0.4583 {}
-Разброс 0.0001
 Численность классов [571 104]
 ```
 
@@ -132,10 +185,54 @@ compare(
 )
 ```
 
-```text
-Logistic Macro F1 0.8511 {'clf__C': 10, 'clf__class_weight': None}
-Разброс 0.0055
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>4</th>
+      <td>{'C': 10, 'class_weight': None}</td>
+      <td>0.8511</td>
+      <td>0.0055</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'C': 1, 'class_weight': None}</td>
+      <td>0.8472</td>
+      <td>0.0038</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'C': 0.1, 'class_weight': None}</td>
+      <td>0.8032</td>
+      <td>0.0349</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'C': 0.1, 'class_weight': 'balanced'}</td>
+      <td>0.7704</td>
+      <td>0.0143</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'C': 1, 'class_weight': 'balanced'}</td>
+      <td>0.7682</td>
+      <td>0.0168</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'C': 10, 'class_weight': 'balanced'}</td>
+      <td>0.7672</td>
+      <td>0.0180</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s3"></a>
 
@@ -157,10 +254,66 @@ compare(
 )
 ```
 
-```text
-KNN Macro F1 0.8199 {'clf__n_neighbors': 5, 'clf__p': 2, 'clf__weights': 'uniform'}
-Разброс 0.0478
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>2</th>
+      <td>{'n_neighbors': 5, 'p': 2, 'weights': 'uniform'}</td>
+      <td>0.8199</td>
+      <td>0.0478</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'n_neighbors': 5, 'p': 2, 'weights': 'distance'}</td>
+      <td>0.8199</td>
+      <td>0.0478</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'n_neighbors': 5, 'p': 1, 'weights': 'uniform'}</td>
+      <td>0.8175</td>
+      <td>0.0443</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'n_neighbors': 5, 'p': 1, 'weights': 'distance'}</td>
+      <td>0.8175</td>
+      <td>0.0443</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>{'n_neighbors': 15, 'p': 2, 'weights': 'distan...</td>
+      <td>0.7920</td>
+      <td>0.0481</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'n_neighbors': 15, 'p': 1, 'weights': 'distan...</td>
+      <td>0.7867</td>
+      <td>0.0313</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>{'n_neighbors': 15, 'p': 2, 'weights': 'uniform'}</td>
+      <td>0.7862</td>
+      <td>0.0561</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'n_neighbors': 15, 'p': 1, 'weights': 'uniform'}</td>
+      <td>0.7717</td>
+      <td>0.0330</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s4"></a>
 
@@ -182,10 +335,54 @@ compare(
 )
 ```
 
-```text
-Tree Macro F1 0.7803 {'clf__max_depth': 7, 'clf__min_samples_leaf': 2}
-Разброс 0.0137
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>2</th>
+      <td>{'max_depth': 7, 'min_samples_leaf': 2}</td>
+      <td>0.7803</td>
+      <td>0.0137</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'max_depth': None, 'min_samples_leaf': 2}</td>
+      <td>0.7690</td>
+      <td>0.0280</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'max_depth': 3, 'min_samples_leaf': 2}</td>
+      <td>0.7648</td>
+      <td>0.0237</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'max_depth': None, 'min_samples_leaf': 10}</td>
+      <td>0.7534</td>
+      <td>0.0250</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'max_depth': 7, 'min_samples_leaf': 10}</td>
+      <td>0.7473</td>
+      <td>0.0225</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'max_depth': 3, 'min_samples_leaf': 10}</td>
+      <td>0.7386</td>
+      <td>0.0244</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s5"></a>
 
@@ -208,10 +405,42 @@ compare(
 )
 ```
 
-```text
-Forest Macro F1 0.8331 {'clf__max_features': 'sqrt', 'clf__min_samples_leaf': 1}
-Разброс 0.0246
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{'max_features': 'sqrt', 'min_samples_leaf': 1}</td>
+      <td>0.8331</td>
+      <td>0.0246</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'max_features': 0.7, 'min_samples_leaf': 1}</td>
+      <td>0.8326</td>
+      <td>0.0278</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'max_features': 0.7, 'min_samples_leaf': 5}</td>
+      <td>0.8286</td>
+      <td>0.0370</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'max_features': 'sqrt', 'min_samples_leaf': 5}</td>
+      <td>0.8119</td>
+      <td>0.0262</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s6"></a>
 
@@ -226,10 +455,72 @@ SVC ищет широкий зазор между классами, RBF-ядро
 compare("SVM", SVC(), {"C": [0.5, 5, 50], "gamma": ["scale", 0.01, 0.1]}, scale=True)
 ```
 
-```text
-SVM Macro F1 0.8631 {'clf__C': 50, 'clf__gamma': 0.01}
-Разброс 0.0293
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>7</th>
+      <td>{'C': 50, 'gamma': 0.01}</td>
+      <td>0.8631</td>
+      <td>0.0293</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'C': 5, 'gamma': 'scale'}</td>
+      <td>0.8550</td>
+      <td>0.0302</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'C': 5, 'gamma': 0.1}</td>
+      <td>0.8550</td>
+      <td>0.0302</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'C': 5, 'gamma': 0.01}</td>
+      <td>0.8253</td>
+      <td>0.0365</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>{'C': 50, 'gamma': 'scale'}</td>
+      <td>0.8181</td>
+      <td>0.0200</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>{'C': 50, 'gamma': 0.1}</td>
+      <td>0.8181</td>
+      <td>0.0200</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'C': 0.5, 'gamma': 'scale'}</td>
+      <td>0.8009</td>
+      <td>0.0605</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'C': 0.5, 'gamma': 0.1}</td>
+      <td>0.8009</td>
+      <td>0.0605</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'C': 0.5, 'gamma': 0.01}</td>
+      <td>0.7543</td>
+      <td>0.0455</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s7"></a>
 
@@ -244,10 +535,30 @@ GaussianNB оценивает среднее и дисперсию призна�
 compare("Bayes", GaussianNB(), {"var_smoothing": [1e-9, 1e-5]}, scale=False)
 ```
 
-```text
-Bayes Macro F1 0.7916 {'clf__var_smoothing': 1e-09}
-Разброс 0.042
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{'var_smoothing': 1e-09}</td>
+      <td>0.7916</td>
+      <td>0.042</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'var_smoothing': 1e-05}</td>
+      <td>0.7916</td>
+      <td>0.042</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s8"></a>
 
@@ -270,10 +581,42 @@ compare(
 )
 ```
 
-```text
-Boosting Macro F1 0.8613 {'clf__learning_rate': 0.05, 'clf__max_leaf_nodes': 7}
-Разброс 0.0273
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{'learning_rate': 0.05, 'max_leaf_nodes': 7}</td>
+      <td>0.8613</td>
+      <td>0.0273</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'learning_rate': 0.05, 'max_leaf_nodes': 15}</td>
+      <td>0.8463</td>
+      <td>0.0256</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'learning_rate': 0.15, 'max_leaf_nodes': 15}</td>
+      <td>0.8422</td>
+      <td>0.0186</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'learning_rate': 0.15, 'max_leaf_nodes': 7}</td>
+      <td>0.8212</td>
+      <td>0.0274</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="metrics"></a>
 
@@ -296,11 +639,16 @@ from sklearn.metrics import (
 )
 
 # Сортируем лучшие средние оценки семейств по убыванию F1.
-scores = pd.Series({k: r.best_score_ for k, r in runs.items()}).sort_values(ascending=False)
+scores = pd.Series({name: row[METRIC] for name, row in runs.items()})
+scores = scores.sort_values(ascending=METRIC == "MAE")
 display(scores)
-# По имени первой строки извлекаем уже обученную модель победителя.
-best = runs[scores.index[0]].best_estimator_
-# Даём модели только вопросы из теста. Её ответы записываем в pred, чтобы сравнить с y_test.
+winner = runs[scores.index[0]]
+# Повторяем подготовку на всех учебных строках с выбранными настройками.
+final_pipeline = Pipeline([
+    ("variant", make_variant_preprocessing(winner["scale"])),
+    ("model", winner["model"]),
+])
+best = final_pipeline.fit(X_train, y_train)
 pred = best.predict(X_test)
 print(classification_report(y_test, pred, zero_division=0))
 print("Balanced accuracy", balanced_accuracy_score(y_test, pred))

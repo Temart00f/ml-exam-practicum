@@ -6,7 +6,7 @@
 
 - [1. Первичный анализ и наивная модель](#s1)
 - [2. Сравнение моделей на одинаковых фолдах](#s2)
-- [3. Optuna, обычная сетка и случайный поиск](#s3)
+- [3. Подбор настроек через Optuna](#s3)
 - [4. Порог, стоимость и калибровка](#s4)
 - [5. Gain, Lift и ограничение на число проверок](#s5)
 
@@ -75,7 +75,8 @@ class
 Name: proportion, dtype: float64
 ```
 
-Допустим, пропустили два нарушения и зря проверили три заявки. Одна пропущенная ошибка стоит 10, одна лишняя проверка — 1. Общая стоимость равна 2 × 10 + 3 = 23. Это и считает поле «Стоимость».
+### Выбор метрики
+Как в задаче с ядовитыми грибами, хотим пропустить как можно меньше опасных случаев. Выбираем модель по полноте класса 1. Затем отдельно настраиваем порог по стоимости ошибок. AP в конце показывает, насколько хорошо ранжируются заявки.
 
 ```python
 def scores_p(actual, predicted):
@@ -151,305 +152,623 @@ Accuracy константы на train: 0.9044444444444445
 
 ## 2. Сравнение моделей на одинаковых фолдах
 
-Функция make_classifier работает как выбор модели по короткому имени. Например, RF означает случайный лес. Словарь params хранит его настройки. Функция только создаёт модель, обучение произойдёт дальше.
+### Подготовим два набора полей
+В исходном наборе восемь чисел. В расширенном добавим произведение двух первых столбцов. Так проверим, даёт ли что-то их совместное использование. В каждом опыте оставляем одни и те же пять частей данных.
 
 ```python
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
 from xgboost import XGBClassifier
+
+LR_NAME = "Логистическая регрессия"
+RF_NAME = "Случайный лес"
+XGB_NAME = "Градиентный бустинг"
+METRIC_NAMES = ["Recall p", "F1 p", "Precision p"]
+N_TRIALS = 8
+
+def add_features(data):
+    """Вычисляем дополнительное поле внутри каждой строки, без использования ответа."""
+    return data.assign(product=data["x0"] * data["x1"])
+
+X_train_raw = add_features(X_train)
+X_test_raw = add_features(X_test)
+y_train_enc, y_test_enc = y_train, y_test
+NUMERIC_VARIANTS = {"Исходный": list(X_train), "Расширенный": list(X_train_raw)}
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+splits = list(cv.split(X_train_raw, y_train_enc))
+
+START_PARAMS = {
+    LR_NAME: {"C": 1.0, "class_weight": None},
+    RF_NAME: {"n_estimators": 96, "max_depth": None, "min_samples_leaf": 1,
+              "max_features": "sqrt", "class_weight": None},
+    XGB_NAME: {"n_estimators": 96, "max_depth": 6, "learning_rate": 0.16,
+               "min_child_weight": 1, "scale_pos_weight": 1.0},
+}
 
 
 def make_classifier(name, params):
-    """Создаёт новый классификатор с настройками одного опыта."""
-    if name == "LR":
-        # Масштаб должен обучаться заново внутри каждого фолда.
-        return make_pipeline(
-            # Сначала нормируем признаки, затем передаём выбранные настройки через распаковку словаря.
-            StandardScaler(), LogisticRegression(max_iter=1500, random_state=SEED, **params)
-        )
-    if name == "RF":
-        # Число деревьев фиксируем, остальные настройки приходят из params.
-        return RandomForestClassifier(n_estimators=80, random_state=SEED, n_jobs=2, **params)
-    if name == "XGB":
-        return XGBClassifier(
-            # logloss задаёт внутреннюю метрику бустинга. Сравнение моделей ниже идёт по AP.
-            n_estimators=80, random_state=SEED, n_jobs=2, eval_metric="logloss", **params
-        )
-    raise ValueError(f"Неизвестная модель {name}")
-
-
-# Сохраняем позиции один раз. Каждый алгоритм встретит те же проверочные заявки.
-cv = StratifiedKFold(n_splits=4, shuffle=True, random_state=SEED)
-# Сохраняем пары индексов, чтобы все модели проверялись на одних и тех же заявках.
-folds = list(cv.split(X_train, y_train))
+    """На каждом фолде начинаем с новой модели."""
+    if name == LR_NAME:
+        return LogisticRegression(max_iter=4000, random_state=SEED, **params)
+    if name == RF_NAME:
+        return RandomForestClassifier(random_state=SEED, n_jobs=2, **params)
+    if name == XGB_NAME:
+        return XGBClassifier(random_state=SEED, n_jobs=2, tree_method="hist", max_bin=64, **params)
+    raise ValueError(name)
 ```
 
-Делим заявки на четыре части. Обучаемся на трёх и проверяем на оставшейся, пока каждая часть не побывает проверочной. AP показывает, насколько хорошо нарушения поднимаются в начало списка. Сравниваем средний AP и то, как сильно он меняется от проверки к проверке.
+### Подготовка данных для каждого фолда
+В одном фолде у нас четыре объекта. В **A** лежат вопросы для обучения, в **y_tr** — ответы к ним. В **B** лежат вопросы для проверки, в **y_va** — правильные ответы, с которыми сравним прогноз. Один раз готовим эти четвёрки и используем их повторно, когда меняем настройки модели.
 
 ```python
-def score_folds(model_factory, folds):
-    """Возвращает показатели обучения и проверки отдельно для каждого фолда."""
-    rows = []
-    # Нумеруем фолды с единицы и извлекаем позиции обеих частей.
-    for number, (train_idx, valid_idx) in enumerate(folds, 1):
-        # В индексах DataFrame после split есть разрывы. iloc обращается по позиции.
-        X_tr, X_va = X_train.iloc[train_idx], X_train.iloc[valid_idx]
-        # Теми же позициями выбираем ответы, сохраняя соответствие строк.
-        y_tr, y_va = y_train.iloc[train_idx], y_train.iloc[valid_idx]
-        # Скобки создают новую модель. Она ещё ничего не знает о предыдущих проверках.
-        model = model_factory()
-        # Обучаемся только на текущей обучающей части.
-        model.fit(X_tr, y_tr)
-        # В этой задаче classes_ = [0,1]. Для строк проверьте номер нужного класса.
-        prob = model.predict_proba(X_va)[:, 1]
-        rows.append(
-            {
-                "Фолд": number,
-                # AP на знакомых данных служит ориентиром для диагностики переобучения.
-                "AP train": average_precision_score(y_tr, model.predict_proba(X_tr)[:, 1]),
-                # AP на отложенных строках оценивает ранжирование без выбора порога.
-                "AP valid": average_precision_score(y_va, prob),
-                # Превращаем вероятности в решения и добавляем все поля словаря метрик.
-                **scores_p(y_va, prob >= 0.5),
-            }
-        )
-    return pd.DataFrame(rows)
+from time import perf_counter
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import recall_score, precision_score, f1_score
+
+def make_base_preprocessing():
+    """Заполняем пустоты медианами и сохраняем названия столбцов."""
+    return SimpleImputer(strategy="median").set_output(transform="pandas")
 
 
-def summarize_folds(scores):
-    """Показывает среднее, разброс и разрыв между обучением и валидацией."""
-    return pd.Series(
-        {
-            # Усредняем оценки качества по проверочным частям.
-            "AP": scores["AP valid"].mean(),
-            # Измеряем изменчивость результата между фолдами.
-            "std": scores["AP valid"].std(),
-            # Большой положительный разрыв указывает на возможное переобучение.
-            "разрыв": (scores["AP train"] - scores["AP valid"]).mean(),
-            # Усредняем суммарную стоимость ошибок одного фолда.
-            "средняя цена": scores["Стоимость"].mean(),
-        }
-    )
+def make_variant_preprocessing(variant, scaler):
+    """Выбираем столбцы и способ изменения масштаба."""
+    from sklearn.compose import ColumnTransformer
+
+    # Во время обучения и прогноза берём одни и те же столбцы в одном порядке.
+    columns = NUMERIC_VARIANTS[variant]
+    transform = StandardScaler() if scaler == "StandardScaler" else "passthrough"
+    return ColumnTransformer(
+        [("num", transform, columns)], verbose_feature_names_out=False
+    ).set_output(transform="pandas")
 
 
-variants = {
-    "LR": ("LR", {}),
-    # Повышаем вес редкого класса пропорционально обратной частоте.
-    "LR с весами": ("LR", {"class_weight": "balanced"}),
-    # Запрещаем листья, построенные менее чем по трём объектам.
-    "RF": ("RF", {"min_samples_leaf": 3}),
-    # Ограничиваем сложность деревьев и вклад каждого шага бустинга.
-    "XGB": ("XGB", {"max_depth": 3, "learning_rate": 0.1}),
-}
-results = {}
-# Разделяем подпись эксперимента, имя алгоритма и его настройки.
-for label, (name, params) in variants.items():
-    # lambda откладывает создание модели. Внутри score_folds она будет создаваться заново для каждой проверки.
-    scores = score_folds(lambda: make_classifier(name, params), folds)
-    # Сохраняем сводку по названию варианта для последующего сравнения.
-    results[label] = summarize_folds(scores)
-display(pd.DataFrame(results).T.sort_values("AP", ascending=False).round(3))
+fold_features = []
+for train_idx, valid_idx in splits:
+    # В каждом проходе заново вычисляем медианы только по учебным строкам.
+    base = make_base_preprocessing()
+    A = base.fit_transform(X_train_raw.iloc[train_idx])
+    B = base.transform(X_train_raw.iloc[valid_idx])
+    y_tr = y_train_enc.iloc[train_idx]
+    y_va = y_train_enc.iloc[valid_idx]
+    assert A.index.equals(y_tr.index) and B.index.equals(y_va.index)
+    fold_features.append((A, B, y_tr, y_va))
+
+
+def prepare_variant_folds(variant, scaler):
+    """Готовим выбранный набор полей для всех проверок."""
+    prepared = []
+    for A, B, y_tr, y_va in fold_features:
+        preprocessing = make_variant_preprocessing(variant, scaler)
+        # На A запоминаем среднее и разброс. К B применяем уже найденные числа.
+        A_scaled = preprocessing.fit_transform(A)
+        B_scaled = preprocessing.transform(B)
+        prepared.append((A_scaled, B_scaled, y_tr, y_va))
+    return prepared
+
+
+# Смотрим на первый фолд. Число вопросов должно совпасть с числом ответов.
+A, B, y_tr, y_va = fold_features[0]
+print("Учимся:", A.shape, y_tr.shape, "Проверяем:", B.shape, y_va.shape)
+display(A.head(2))
+```
+
+```text
+Учимся: (720, 9) (720,) Проверяем: (180, 9) (180,)
 ```
 
 <table border="1" class="dataframe">
   <thead>
     <tr style="text-align: right;">
       <th></th>
-      <th>AP</th>
-      <th>std</th>
-      <th>разрыв</th>
-      <th>средняя цена</th>
+      <th>x0</th>
+      <th>x1</th>
+      <th>x2</th>
+      <th>x3</th>
+      <th>x4</th>
+      <th>x5</th>
+      <th>x6</th>
+      <th>x7</th>
+      <th>product</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <th>XGB</th>
-      <td>0.810</td>
-      <td>0.062</td>
-      <td>0.167</td>
-      <td>83.00</td>
+      <th>644</th>
+      <td>0.056137</td>
+      <td>-0.962196</td>
+      <td>1.044709</td>
+      <td>-1.031631</td>
+      <td>-0.583738</td>
+      <td>0.383604</td>
+      <td>0.587226</td>
+      <td>1.123039</td>
+      <td>-0.054015</td>
     </tr>
     <tr>
-      <th>RF</th>
-      <td>0.808</td>
-      <td>0.048</td>
-      <td>0.163</td>
-      <td>77.75</td>
-    </tr>
-    <tr>
-      <th>LR</th>
-      <td>0.660</td>
-      <td>0.119</td>
-      <td>0.006</td>
-      <td>132.00</td>
-    </tr>
-    <tr>
-      <th>LR с весами</th>
-      <td>0.599</td>
-      <td>0.067</td>
-      <td>0.004</td>
-      <td>89.50</td>
+      <th>758</th>
+      <td>1.744822</td>
+      <td>1.080621</td>
+      <td>0.638542</td>
+      <td>-0.602273</td>
+      <td>1.454304</td>
+      <td>2.211292</td>
+      <td>-2.785419</td>
+      <td>-2.832318</td>
+      <td>1.885490</td>
     </tr>
   </tbody>
 </table>
 
-### Диагностика модели
-Большой разрыв при высоком AP train подсказывает ограничить глубину или увеличить размер листа. Низкое качество на обеих частях относительно нужного уровня подсказывает добавить признаки или ослабить регуляризацию. Большая std требует проверить состав фолдов и количество событий. Сравните LR с весами и без. Веса меняют обучение, а порог меняет решение по готовому баллу. Эти способы могут дать разные результаты.
-
-<a name="s3"></a>
-
-
-## 3. Optuna, обычная сетка и случайный поиск
-GridSearchCV удобен для нескольких известных комбинаций. RandomizedSearchCV подходит для большого пространства с фиксированным бюджетом. Optuna позволяет задать разные параметры разных моделей и опираться на предыдущие результаты. Здесь показываем восемь проб на семейство. При малом бюджете обязательно оставляем исходную конфигурацию.
-
-Вместо ручного перечисления всех настроек задаём допустимые границы. Например, для леса Optuna может предложить оставить в каждом листе минимум 3 объекта, а в следующей попытке — 8.
+### Обучение и сравнение
+Вызов `score_folds(lambda: make_classifier(name, params), folds)` читаем так. На каждом проходе создаём новую модель с теми же настройками, учим её на A и предсказываем ответы для B. Функция `lambda` позволяет создавать модель заново внутри цикла.
 
 ```python
-# Убираем служебные сообщения каждой пробы. Параметры и итоговые метрики останутся в study.
-import optuna
+def score_folds(model_factory, folds):
+    """Получаем по одной строке результатов на каждую проверку."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory()
+        model.fit(A, y_tr)
+        elapsed = perf_counter() - started
 
-# Показываем предупреждения и ошибки, пропуская служебный журнал проб.
-optuna.logging.set_verbosity(optuna.logging.WARNING)
-# Устанавливаем отдельный бюджет проб для каждого семейства.
-N_TRIALS = 8
-
-
-def suggest_parameters(name, trial):
-    """Логарифмический шаг для масштабов, целые значения для размеров дерева."""
-    if name == "LR":
-        return {
-            # Ищем силу регуляризации по порядкам величины, а не с равномерным шагом.
-            "C": trial.suggest_float("C", 0.01, 30, log=True),
-            # Даём поиску выбор между одинаковыми и сбалансированными весами.
-            "class_weight": trial.suggest_categorical("class_weight", [None, "balanced"]),
-        }
-    if name == "RF":
-        return {
-            # Подбираем минимальное число примеров в листе леса.
-            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 12),
-            # Ограничиваем диапазон глубины деревьев леса.
-            "max_depth": trial.suggest_int("max_depth", 3, 14),
-        }
-    if name == "XGB":
-        return {
-            # Для последовательного бустинга проверяем более мелкие деревья.
-            "max_depth": trial.suggest_int("max_depth", 2, 6),
-            # Настраиваем долю вклада очередного дерева на логарифмической шкале.
-            "learning_rate": trial.suggest_float("learning_rate", 0.03, 0.3, log=True),
-        }
-    raise ValueError(name)
-```
-
-Одна попытка — это один набор настроек и четыре проверки на разных частях данных. Функция возвращает среднее качество. Optuna получает восемь попыток на каждую модель. В таблицу также добавляем прежние результаты на случай, если подбор не помог.
-
-```python
-def tune_pair(name):
-    """Максимизирует средний AP на фиксированных фолдах."""
-
-    def objective(trial):
-        # Получаем параметры только того семейства, которое сейчас настраиваем.
-        params = suggest_parameters(name, trial)
-        # lambda откладывает создание модели. Внутри score_folds она будет создаваться заново для каждой проверки.
-        scores = score_folds(lambda: make_classifier(name, params), folds)
-        # В историю заносим и разброс. Целевая функция возвращает одно число.
-        trial.set_user_attr("std", float(scores["AP valid"].std()))
-        # Передаём поиску одно число для сравнения конфигураций.
-        return scores["AP valid"].mean()
-
-    study = optuna.create_study(
-        # Более высокий AP означает лучшее ранжирование.
-        direction="maximize",
-        # Первые четыре пробы случайны, затем TPE учитывает предыдущие результаты.
-        sampler=optuna.samplers.TPESampler(seed=SEED, n_startup_trials=4),
-    )
-    # Вызываем целевую функцию в пределах заданного бюджета.
-    study.optimize(objective, n_trials=N_TRIALS)
-    # Возвращаем историю проб вместе с лучшей конфигурацией.
-    return study
+        # В predict передаём только вопросы. Ответы используем после прогноза.
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, **scores_p(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
 
 
-# Запускаем отдельный поиск для каждого семейства моделей.
-studies = {name: tune_pair(name) for name in ["LR", "RF", "XGB"]}
-# В общей таблице сохраняем и базовые модели. Плохой подбор не должен вытеснить хороший исходный вариант.
-summary = [
-    # Переносим исходные настройки и их оценки в общую таблицу сравнения.
-    (label, name, params, results[label]["AP"]) for label, (name, params) in variants.items()
-]
-for name, study in studies.items():
-    # Дописываем лучшую пробу соответствующего алгоритма.
-    summary.append((name + " Optuna", name, study.best_params, study.best_value))
-table = pd.DataFrame(summary, columns=["Опыт", "Модель", "Настройки", "AP"]).sort_values(
-    # Первой ставим конфигурацию с максимальным средним AP.
-    "AP", ascending=False
-)
-display(table)
-# Извлекаем строку победителя по позиции после сортировки.
-winner = table.iloc[0]
-# Создаём модель с найденными параметрами для подбора порога.
-best = make_classifier(winner["Модель"], winner["Настройки"])
+def summarize_folds(scores):
+    """Для каждой метрики показываем среднее и разброс между проверками."""
+    summary = {}
+    for metric in METRIC_NAMES:
+        summary[metric] = scores[metric].mean()
+        summary["σ " + metric] = scores[metric].std(ddof=0)
+    return summary
+
+
+SCALING_MODELS = {
+    LR_NAME: lambda: LogisticRegression(max_iter=4000, random_state=SEED),
+    RF_NAME: lambda: RandomForestClassifier(n_estimators=64, random_state=SEED, n_jobs=2),
+}
+scaling_rows = []
+
+
+def compare_scaler(variant, scaler):
+    """Сравниваем две модели на одном и том же варианте таблицы."""
+    prepared = prepare_variant_folds(variant, scaler)
+    for name, factory in SCALING_MODELS.items():
+        scores = score_folds(factory, prepared)
+        scaling_rows.append({"Набор": variant, "Скалирование": scaler,
+                             "Модель": name, **summarize_folds(scores)})
+
+
+for variant in NUMERIC_VARIANTS:
+    compare_scaler(variant, "StandardScaler")
+    compare_scaler(variant, "Без изменения")
+display(pd.DataFrame(scaling_rows).round(4))
 ```
 
 <table border="1" class="dataframe">
   <thead>
     <tr style="text-align: right;">
       <th></th>
-      <th>Опыт</th>
+      <th>Набор</th>
+      <th>Скалирование</th>
       <th>Модель</th>
-      <th>Настройки</th>
-      <th>AP</th>
+      <th>Recall p</th>
+      <th>σ Recall p</th>
+      <th>F1 p</th>
+      <th>σ F1 p</th>
+      <th>Precision p</th>
+      <th>σ Precision p</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <th>6</th>
-      <td>XGB Optuna</td>
-      <td>XGB</td>
-      <td>{'max_depth': 4, 'learning_rate': 0.0926312056...</td>
-      <td>0.812499</td>
-    </tr>
-    <tr>
-      <th>3</th>
-      <td>XGB</td>
-      <td>XGB</td>
-      <td>{'max_depth': 3, 'learning_rate': 0.1}</td>
-      <td>0.810184</td>
-    </tr>
-    <tr>
-      <th>2</th>
-      <td>RF</td>
-      <td>RF</td>
-      <td>{'min_samples_leaf': 3}</td>
-      <td>0.807872</td>
-    </tr>
-    <tr>
-      <th>5</th>
-      <td>RF Optuna</td>
-      <td>RF</td>
-      <td>{'min_samples_leaf': 4, 'max_depth': 7}</td>
-      <td>0.807781</td>
-    </tr>
-    <tr>
       <th>0</th>
-      <td>LR</td>
-      <td>LR</td>
-      <td>{}</td>
-      <td>0.660226</td>
-    </tr>
-    <tr>
-      <th>4</th>
-      <td>LR Optuna</td>
-      <td>LR</td>
-      <td>{'C': 1.2067245262919604, 'class_weight': None}</td>
-      <td>0.660150</td>
+      <td>Исходный</td>
+      <td>StandardScaler</td>
+      <td>Логистическая регрессия</td>
+      <td>0.4059</td>
+      <td>0.0991</td>
+      <td>0.5410</td>
+      <td>0.1118</td>
+      <td>0.8213</td>
+      <td>0.1122</td>
     </tr>
     <tr>
       <th>1</th>
-      <td>LR с весами</td>
-      <td>LR</td>
-      <td>{'class_weight': 'balanced'}</td>
-      <td>0.599350</td>
+      <td>Исходный</td>
+      <td>StandardScaler</td>
+      <td>Случайный лес</td>
+      <td>0.6516</td>
+      <td>0.1157</td>
+      <td>0.7124</td>
+      <td>0.0967</td>
+      <td>0.8136</td>
+      <td>0.1340</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Исходный</td>
+      <td>Без изменения</td>
+      <td>Логистическая регрессия</td>
+      <td>0.4059</td>
+      <td>0.0991</td>
+      <td>0.5410</td>
+      <td>0.1118</td>
+      <td>0.8213</td>
+      <td>0.1122</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Исходный</td>
+      <td>Без изменения</td>
+      <td>Случайный лес</td>
+      <td>0.6516</td>
+      <td>0.1157</td>
+      <td>0.7124</td>
+      <td>0.0967</td>
+      <td>0.8136</td>
+      <td>0.1340</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>Расширенный</td>
+      <td>StandardScaler</td>
+      <td>Логистическая регрессия</td>
+      <td>0.4405</td>
+      <td>0.0685</td>
+      <td>0.5854</td>
+      <td>0.0687</td>
+      <td>0.8906</td>
+      <td>0.0950</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>Расширенный</td>
+      <td>StandardScaler</td>
+      <td>Случайный лес</td>
+      <td>0.6974</td>
+      <td>0.1205</td>
+      <td>0.7353</td>
+      <td>0.1072</td>
+      <td>0.7996</td>
+      <td>0.1325</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>Расширенный</td>
+      <td>Без изменения</td>
+      <td>Логистическая регрессия</td>
+      <td>0.4641</td>
+      <td>0.0646</td>
+      <td>0.6073</td>
+      <td>0.0621</td>
+      <td>0.8978</td>
+      <td>0.0896</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>Расширенный</td>
+      <td>Без изменения</td>
+      <td>Случайный лес</td>
+      <td>0.6974</td>
+      <td>0.1205</td>
+      <td>0.7353</td>
+      <td>0.1072</td>
+      <td>0.7996</td>
+      <td>0.1325</td>
+    </tr>
+  </tbody>
+</table>
+
+<a name="s3"></a>
+
+
+## 3. Подбор настроек через Optuna
+Сначала проверяем заранее выбранные параметры. Для каждой следующей попытки берём тот же набор строк. Сравнение будет честным, потому что между попытками меняются только параметры. В таблице каждая строка — одна попытка, а столбец σ показывает, насколько различались оценки на отдельных частях.
+
+```python
+import optuna
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# Фиксируем одну шкалу для каждого набора до сравнения настроек.
+model_folds = {variant: prepare_variant_folds(variant, "StandardScaler")
+               for variant in NUMERIC_VARIANTS}
+
+
+def suggest_parameters(name, trial):
+    """Выбираем только те параметры, которые понимает текущий алгоритм."""
+    if name == LR_NAME:
+        # Большой C позволяет модели сильнее подстраиваться под учебные ответы.
+        trial.suggest_float("C", 0.01, 30, log=True)
+    elif name == RF_NAME:
+        # Меняем количество деревьев и ограничиваем размер листьев.
+        trial.suggest_int("n_estimators", 64, 128, step=32)
+        trial.suggest_categorical("max_depth", [None, 16, 24, 32])
+        trial.suggest_categorical("max_features", ["sqrt", 0.15])
+        trial.suggest_int("min_samples_leaf", 1, 3)
+    elif name == XGB_NAME:
+        trial.suggest_int("n_estimators", 64, 160, step=32)
+        trial.suggest_int("max_depth", 4, 8)
+        trial.suggest_float("learning_rate", 0.06, 0.25, log=True)
+        trial.suggest_categorical("min_child_weight", [1, 3, 5])
+        # Вес ошибок по редкому классу в бустинге задаётся отдельно.
+        trial.suggest_categorical("scale_pos_weight", [0.8, 1.0, 1.2])
+    if name != XGB_NAME:
+        trial.suggest_categorical("class_weight", [None, "balanced"])
+    return trial.params
+
+
+def tune_pair(name, variant):
+    """Подбираем параметры одной модели на одном наборе признаков."""
+    folds = model_folds[variant]
+
+    def objective(trial):
+        # Одна попытка задаёт параметры, затем мы проверяем их на всех фолдах.
+        params = suggest_parameters(name, trial)
+        scores = score_folds(lambda: make_classifier(name, params), folds)
+        summary = summarize_folds(scores)
+        # Сохраняем отдельные проверки, чтобы можно было разобрать плохой результат.
+        trial.set_user_attr("fold_metrics", scores.reset_index().to_dict("records"))
+        trial.set_user_attr("summary", summary)
+        return summary[METRIC_NAMES[0]]
+
+    sampler = optuna.samplers.TPESampler(seed=SEED, n_startup_trials=4)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.enqueue_trial(START_PARAMS[name])
+    study.optimize(objective, n_trials=N_TRIALS, n_jobs=1)
+    return study
+```
+
+```python
+studies = {}
+rows = []
+for name in START_PARAMS:
+    for variant in NUMERIC_VARIANTS:
+        study = tune_pair(name, variant)
+        studies[name, variant] = study
+        for trial in study.trials:
+            # В итоговой таблице сохраняем и оценки, и настройки для повторного обучения.
+            rows.append({"Модель": name, "Набор": variant, "Проба": trial.number,
+                         "Параметры": trial.params, **trial.user_attrs["summary"]})
+
+cv_results = pd.DataFrame(rows)
+# Показываем лучший результат каждой пары отдельно, чтобы видеть все модели.
+indices = cv_results.groupby(["Модель", "Набор"])[METRIC_NAMES[0]].idxmax()
+display(cv_results.loc[indices].drop(columns="Параметры").round(4))
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Модель</th>
+      <th>Набор</th>
+      <th>Проба</th>
+      <th>Recall p</th>
+      <th>σ Recall p</th>
+      <th>F1 p</th>
+      <th>σ F1 p</th>
+      <th>Precision p</th>
+      <th>σ Precision p</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>33</th>
+      <td>Градиентный бустинг</td>
+      <td>Исходный</td>
+      <td>1</td>
+      <td>0.6621</td>
+      <td>0.1029</td>
+      <td>0.7410</td>
+      <td>0.0817</td>
+      <td>0.8474</td>
+      <td>0.0502</td>
+    </tr>
+    <tr>
+      <th>40</th>
+      <td>Градиентный бустинг</td>
+      <td>Расширенный</td>
+      <td>0</td>
+      <td>0.6627</td>
+      <td>0.0684</td>
+      <td>0.7347</td>
+      <td>0.0653</td>
+      <td>0.8267</td>
+      <td>0.0703</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>Логистическая регрессия</td>
+      <td>Исходный</td>
+      <td>4</td>
+      <td>0.7902</td>
+      <td>0.0717</td>
+      <td>0.4120</td>
+      <td>0.0402</td>
+      <td>0.2792</td>
+      <td>0.0302</td>
+    </tr>
+    <tr>
+      <th>12</th>
+      <td>Логистическая регрессия</td>
+      <td>Расширенный</td>
+      <td>4</td>
+      <td>0.8131</td>
+      <td>0.0700</td>
+      <td>0.4187</td>
+      <td>0.0423</td>
+      <td>0.2823</td>
+      <td>0.0313</td>
+    </tr>
+    <tr>
+      <th>17</th>
+      <td>Случайный лес</td>
+      <td>Исходный</td>
+      <td>1</td>
+      <td>0.7320</td>
+      <td>0.1162</td>
+      <td>0.7404</td>
+      <td>0.1113</td>
+      <td>0.7573</td>
+      <td>0.1248</td>
+    </tr>
+    <tr>
+      <th>30</th>
+      <td>Случайный лес</td>
+      <td>Расширенный</td>
+      <td>6</td>
+      <td>0.7549</td>
+      <td>0.1373</td>
+      <td>0.7505</td>
+      <td>0.1254</td>
+      <td>0.7592</td>
+      <td>0.1364</td>
+    </tr>
+  </tbody>
+</table>
+
+### Выбор и повторное обучение
+Теперь берём лучшую конфигурацию и учим её на всех учебных строках. В `final_pipeline` сохраняем три шага. Сначала заполняем пропуски, потом выбираем столбцы и меняем масштаб, затем получаем прогноз. В приложение передаём все три шага вместе.
+
+```python
+# При почти одинаковой полноте предпочтём более высокий F1.
+close_recall = cv_results["Recall p"].max() - 0.0005
+shortlist = cv_results.loc[cv_results["Recall p"] >= close_recall].sort_values(
+    ["F1 p", "Precision p", "σ Recall p"],
+    ascending=[False, False, True], kind="stable"
+)
+winner = shortlist.iloc[0]
+winner_name, winner_variant = winner[["Модель", "Набор"]]
+
+
+def make_final_pipeline(row):
+    """Восстанавливаем все шаги по одной строке таблицы результатов."""
+    return Pipeline([
+        ("base", make_base_preprocessing()),
+        ("variant", make_variant_preprocessing(row["Набор"], "StandardScaler")),
+        ("model", make_classifier(row["Модель"], row["Параметры"])),
+    ])
+
+
+final_pipeline = make_final_pipeline(winner)
+final_pipeline.fit(X_train_raw, y_train_enc)
+# Срез до последнего шага показывает таблицу, которую получает классификатор.
+prepared_train = final_pipeline[:-1].transform(X_train_raw)
+print(winner_name, winner_variant, winner["Параметры"])
+display(prepared_train.head(2))
+```
+
+```text
+Логистическая регрессия Расширенный {'C': 20.0331127526601, 'class_weight': 'balanced'}
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>x0</th>
+      <th>x1</th>
+      <th>x2</th>
+      <th>x3</th>
+      <th>x4</th>
+      <th>x5</th>
+      <th>x6</th>
+      <th>x7</th>
+      <th>product</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>644</th>
+      <td>-0.881262</td>
+      <td>-1.156007</td>
+      <td>0.518889</td>
+      <td>-0.052016</td>
+      <td>-0.976311</td>
+      <td>0.226805</td>
+      <td>0.480309</td>
+      <td>1.100784</td>
+      <td>-0.513382</td>
+    </tr>
+    <tr>
+      <th>758</th>
+      <td>0.744027</td>
+      <td>0.033074</td>
+      <td>0.282962</td>
+      <td>0.387351</td>
+      <td>1.310327</td>
+      <td>1.350890</td>
+      <td>-1.137592</td>
+      <td>-2.680218</td>
+      <td>0.187521</td>
+    </tr>
+  </tbody>
+</table>
+
+```python
+# Проверяем порядок строк и признаков перед расчётом итоговых метрик.
+prepared_test = final_pipeline[:-1].transform(X_test_raw)
+assert prepared_test.columns.equals(prepared_train.columns)
+assert prepared_test.index.equals(y_test_enc.index)
+final_model = final_pipeline.named_steps["model"]
+positive_idx = final_model.classes_.tolist().index(1)
+train_pred = final_model.predict(prepared_train)
+test_pred = final_model.predict(prepared_test)
+test_prob_p = final_model.predict_proba(prepared_test)[:, positive_idx]
+
+evaluation = pd.DataFrame({
+    "Train": scores_p(y_train_enc, train_pred),
+    "CV": winner[METRIC_NAMES].to_dict(),
+    "Test": scores_p(y_test_enc, test_pred),
+    "Dummy": scores_p(y_test_enc, dummy.predict(X_test)),
+}).T
+display(evaluation[METRIC_NAMES].round(4))
+
+# Дальше подбираем порог по прогнозам на учебных фолдах.
+best = final_pipeline
+X_train, X_test = X_train_raw, X_test_raw
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Recall p</th>
+      <th>F1 p</th>
+      <th>Precision p</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>Train</th>
+      <td>0.8140</td>
+      <td>0.4167</td>
+      <td>0.2800</td>
+    </tr>
+    <tr>
+      <th>CV</th>
+      <td>0.8131</td>
+      <td>0.4187</td>
+      <td>0.2823</td>
+    </tr>
+    <tr>
+      <th>Test</th>
+      <td>0.7931</td>
+      <td>0.3898</td>
+      <td>0.2584</td>
+    </tr>
+    <tr>
+      <th>Dummy</th>
+      <td>0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
     </tr>
   </tbody>
 </table>
@@ -463,7 +782,7 @@ best = make_classifier(winner["Модель"], winner["Настройки"])
 
 ```python
 # Каждую строку оценивает модель, обученная на остальных фолдах.
-oof = cross_val_predict(best, X_train, y_train, cv=folds, method="predict_proba")[:, 1]
+oof = cross_val_predict(best, X_train, y_train, cv=splits, method="predict_proba")[:, 1]
 # На сетке из 101 порога найдём компромисс между пропуском и ложной тревогой.
 costs = pd.DataFrame(
     # Сравниваем вероятности с каждым порогом и записываем ошибки в отдельную строку.
@@ -497,24 +816,24 @@ print("ROC-AUC", roc_auc_score(y_test, prob), "AP", average_precision_score(y_te
   </thead>
   <tbody>
     <tr>
-      <th>4</th>
-      <td>0.04</td>
-      <td>0.872093</td>
-      <td>0.441176</td>
-      <td>0.585938</td>
-      <td>11</td>
-      <td>95</td>
-      <td>205</td>
-    </tr>
-    <tr>
       <th>50</th>
       <td>0.50</td>
-      <td>0.604651</td>
-      <td>0.852459</td>
-      <td>0.707483</td>
-      <td>34</td>
-      <td>9</td>
-      <td>349</td>
+      <td>0.813953</td>
+      <td>0.281124</td>
+      <td>0.417910</td>
+      <td>16</td>
+      <td>179</td>
+      <td>339</td>
+    </tr>
+    <tr>
+      <th>65</th>
+      <td>0.65</td>
+      <td>0.709302</td>
+      <td>0.476562</td>
+      <td>0.570093</td>
+      <td>25</td>
+      <td>67</td>
+      <td>317</td>
     </tr>
   </tbody>
 </table>
@@ -529,37 +848,36 @@ print("ROC-AUC", roc_auc_score(y_test, prob), "AP", average_precision_score(y_te
   <tbody>
     <tr>
       <th>Recall p</th>
-      <td>0.827586</td>
+      <td>0.586207</td>
     </tr>
     <tr>
       <th>Precision p</th>
-      <td>0.333333</td>
+      <td>0.320755</td>
     </tr>
     <tr>
       <th>F1 p</th>
-      <td>0.475248</td>
+      <td>0.414634</td>
     </tr>
     <tr>
       <th>FN</th>
-      <td>5.000000</td>
+      <td>12.000000</td>
     </tr>
     <tr>
       <th>FP</th>
-      <td>48.000000</td>
+      <td>36.000000</td>
     </tr>
     <tr>
       <th>Стоимость</th>
-      <td>98.000000</td>
+      <td>156.000000</td>
     </tr>
   </tbody>
 </table>
 
 ```text
-ROC-AUC 0.9034228273317216 AP 0.7285826267792576
+ROC-AUC 0.8367476778216059 AP 0.566658138305784
 ```
 
-### Вывод по опыту
-Внутри train порог 0,04 снизил стоимость с 349 до 205. Пропущенных нарушений стало 11 вместо 34, а ложных тревог — 95 вместо 9. На отложенных заявках получили 5 пропусков и 48 ложных тревог. Итоговая стоимость равна 5 × 10 + 48 = 98. Если отдел не успевает обработать такой поток, переходите к ограничению по K.
+Сравним строки для порога 0,5 и найденного порога. Снижение порога обычно уменьшает FN и увеличивает FP. Выбираем правило по стоимости на обучающих строках. Итоговые расходы считаем на тесте отдельно.
 
 Если ста заявкам модель дала риск около 20%, примерно в двадцати из них ожидаем нарушение. График помогает проверить это соответствие. Точки ниже диагонали означают, что реальных нарушений меньше, чем ожидала модель.
 
@@ -569,7 +887,7 @@ from sklearn.calibration import CalibrationDisplay
 # Диагональ означает совпадение вероятности с фактической долей событий в группе.
 CalibrationDisplay.from_predictions(
     # Разбиваем прогнозы на пять групп примерно одинаковой численности.
-    y_test, prob, n_bins=5, strategy="quantile", name=winner["Опыт"]
+    y_test, prob, n_bins=5, strategy="quantile", name=winner_name
 )
 plt.show()
 print("Brier", brier_score_loss(y_test, prob))
@@ -582,7 +900,7 @@ display(errors.query("actual == 1 and predicted == 0").nsmallest(4, "probability
 ![Результат 1](img/07_Models-1.png)
 
 ```text
-Brier 0.049386169761419296
+Brier 0.16081989517585332
 ```
 
 <table border="1" class="dataframe">
@@ -597,12 +915,28 @@ Brier 0.049386169761419296
       <th>x5</th>
       <th>x6</th>
       <th>x7</th>
+      <th>product</th>
       <th>actual</th>
       <th>probability</th>
       <th>predicted</th>
     </tr>
   </thead>
   <tbody>
+    <tr>
+      <th>1000</th>
+      <td>1.770263</td>
+      <td>4.459142</td>
+      <td>1.263775</td>
+      <td>-2.687817</td>
+      <td>0.947360</td>
+      <td>1.247143</td>
+      <td>-3.122998</td>
+      <td>0.358207</td>
+      <td>7.893855</td>
+      <td>1</td>
+      <td>0.052307</td>
+      <td>0</td>
+    </tr>
     <tr>
       <th>461</th>
       <td>0.309070</td>
@@ -613,22 +947,24 @@ Brier 0.049386169761419296
       <td>0.158207</td>
       <td>0.617225</td>
       <td>-2.005576</td>
+      <td>0.765109</td>
       <td>1</td>
-      <td>0.005318</td>
+      <td>0.117918</td>
       <td>0</td>
     </tr>
     <tr>
-      <th>1042</th>
-      <td>0.434507</td>
-      <td>-1.557371</td>
-      <td>0.125261</td>
-      <td>-0.117965</td>
-      <td>0.022143</td>
-      <td>0.569494</td>
-      <td>0.487570</td>
-      <td>-0.268298</td>
+      <th>833</th>
+      <td>0.079184</td>
+      <td>2.502819</td>
+      <td>2.358449</td>
+      <td>-2.357062</td>
+      <td>-1.259214</td>
+      <td>-1.713039</td>
+      <td>0.054371</td>
+      <td>0.652842</td>
+      <td>0.198183</td>
       <td>1</td>
-      <td>0.010726</td>
+      <td>0.341593</td>
       <td>0</td>
     </tr>
     <tr>
@@ -641,22 +977,9 @@ Brier 0.049386169761419296
       <td>0.415463</td>
       <td>-0.617886</td>
       <td>0.687067</td>
+      <td>0.670553</td>
       <td>1</td>
-      <td>0.011514</td>
-      <td>0</td>
-    </tr>
-    <tr>
-      <th>1000</th>
-      <td>1.770263</td>
-      <td>4.459142</td>
-      <td>1.263775</td>
-      <td>-2.687817</td>
-      <td>0.947360</td>
-      <td>1.247143</td>
-      <td>-3.122998</td>
-      <td>0.358207</td>
-      <td>1</td>
-      <td>0.013357</td>
+      <td>0.373500</td>
       <td>0</td>
     </tr>
   </tbody>
@@ -710,23 +1033,23 @@ display(pd.DataFrame([top_metrics(y_test, prob, k) for k in [10, 30, 60, len(y_t
     <tr>
       <th>0</th>
       <td>10</td>
-      <td>0.900000</td>
-      <td>0.310345</td>
-      <td>9.310345</td>
+      <td>1.000000</td>
+      <td>0.344828</td>
+      <td>10.344828</td>
     </tr>
     <tr>
       <th>1</th>
       <td>30</td>
-      <td>0.700000</td>
-      <td>0.724138</td>
-      <td>7.241379</td>
+      <td>0.466667</td>
+      <td>0.482759</td>
+      <td>4.827586</td>
     </tr>
     <tr>
       <th>2</th>
       <td>60</td>
-      <td>0.383333</td>
-      <td>0.793103</td>
-      <td>3.965517</td>
+      <td>0.300000</td>
+      <td>0.620690</td>
+      <td>3.103448</td>
     </tr>
     <tr>
       <th>3</th>

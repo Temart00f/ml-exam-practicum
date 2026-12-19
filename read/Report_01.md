@@ -1135,16 +1135,16 @@ plt.show()
 ```
 
 ```text
-pearson
-```
-
-```text
-('lw_x', 'lw_y') -0.547
+pearson ('lw_x', 'lw_y') -0.547
 spearman ('lw_x', 'lw_y') -0.585
 ```
 
 ```text
-kendall ('la_x', 'la_y') -0.396
+kendall
+```
+
+```text
+('la_x', 'la_y') -0.396
 ```
 
 ![Результат 1](img/Report_01-1.png)
@@ -1339,138 +1339,571 @@ from sklearn.metrics import (
 )
 from sklearn.utils.class_weight import compute_sample_weight
 
+from sklearn.model_selection import ParameterGrid
+
 SEED = 42
+LR_NAME = "Logistic"
+RF_NAME = "Forest"
+SVM_NAME = "SVM"
+METRIC_NAMES = ["F1 macro", "Accuracy"]
+X_train_raw, X_test_raw = X_train, X_test
+# У нас уже есть четыре понятные строковые метки. sklearn принимает их напрямую.
+y_train_enc, y_test_enc = y_train, y_test
+NUMERIC_VARIANTS = {"Все датчики": features}
+splits = list(GroupKFold(4).split(X_train_raw, y_train_enc, groups))
+
+def scores_activity(actual, predicted):
+    """Каждое из четырёх действий одинаково важно для среднего F1."""
+    return {"F1 macro": f1_score(actual, predicted, average="macro"),
+            "Accuracy": accuracy_score(actual, predicted)}
+
 grids = {
-    # Меняем обратную силу регуляризации логистической модели.
-    "Logistic": {"C": [0.1, 1, 10]},
-    # Перебираем совместно штраф за ошибки и параметр ядра.
-    "SVM": {"C": [1, 10], "gamma": ["scale", 0.03]},
-    # Проверяем два ограничения глубины и два минимальных размера листа.
-    "Forest": {"max_depth": [10, None], "min_samples_leaf": [1, 4]},
+    LR_NAME: {"C": [0.1, 1, 10]},
+    SVM_NAME: {"C": [1, 10], "gamma": ["scale", 0.03]},
+    RF_NAME: {"max_depth": [10, None], "min_samples_leaf": [1, 4]},
 }
+# Для небольшой сетки заранее перечисляем все варианты, чтобы проверить каждый.
+candidates = {name: list(ParameterGrid(grid)) for name, grid in grids.items()}
+START_PARAMS = {name: choices[0] for name, choices in candidates.items()}
+
+
+def suggest_parameters(name, trial):
+    """Берём параметры текущей пробы из допустимых значений."""
+    for key, values in grids[name].items():
+        trial.suggest_categorical(key, values)
+    return trial.params
 
 
 def make_classifier(name, params):
-    """По имени создаёт новую модель. Параметры конкретной пробы задаст GridSearchCV."""
-    if name == "Logistic":
-        # Распаковываем словарь настроек в именованные параметры регрессии.
+    """Собираем одну из трёх моделей для очередной проверки."""
+    if name == LR_NAME:
         return LogisticRegression(max_iter=1500, **params)
-    if name == "SVM":
-        # Создаём классификатор с ядром RBF по умолчанию.
+    if name == SVM_NAME:
         return SVC(random_state=SEED, **params)
-    if name == "Forest":
-        # Фиксируем число деревьев и зерно при сравнении настроек леса.
+    if name == RF_NAME:
         return RandomForestClassifier(n_estimators=120, random_state=SEED, **params)
     raise ValueError(name)
-
-
-def build_pipeline(name):
-    """Последовательно восстанавливает пропуски, меняет масштаб и обучает классификатор."""
-    # Лесу важен порядок значений, моделям Logistic и SVM также важен масштаб.
-    scaler = "passthrough" if name == "Forest" else StandardScaler()
-    return Pipeline(
-        [
-            # Медианы будут вычислены заново внутри каждого обучающего фолда.
-            ("fill", SimpleImputer(strategy="median")),
-            ("scale", scaler),
-            # Создаём исходный классификатор, параметры которого заменит поиск.
-            ("model", make_classifier(name, {})),
-        ]
-    )
 ```
 
 Делим 25 учебных участников на четыре группы. Каждый раз оставляем одну группу для проверки, а на других обучаем модель. Для каждого набора настроек получаем четыре оценки. Семь тестовых участников в этом выборе не участвуют.
 
+### Подготовка данных для каждого фолда
+В одном фолде у нас четыре объекта. В **A** лежат вопросы для обучения, в **y_tr** — ответы к ним. В **B** лежат вопросы для проверки, в **y_va** — правильные ответы, с которыми сравним прогноз. Один раз готовим эти четвёрки и используем их повторно, когда меняем настройки модели.
+
 ```python
-def tune_pair(name, grid):
-    """Проверяет все настройки модели, оставляя каждого человека целиком в одном фолде."""
-    # Например, C превращается в model__C. Так поиск знает, на каком шаге менять настройку.
-    params = {"model__" + key: values for key, values in grid.items()}
-    # Создаём объект поиска. Сам перебор начнётся только при вызове fit.
-    search = GridSearchCV(
-        build_pipeline(name),
-        params,
-        # Даём каждому классу одинаковый вес в итоговом F1.
-        scoring="f1_macro",
-        # Все записи одного человека в каждой проверке идут вместе. Модель не видит часть его записей заранее.
-        cv=GroupKFold(4),
-        # При неудачной конфигурации сразу показываем исключение.
-        error_score="raise",
-    )
-    # groups определяет разбиение. В признаки идентификатор не попадает.
-    search.fit(X_train, y_train, groups=groups)
-    # Возвращаем объект с таблицей проб и обученным победителем.
-    return search
+from time import perf_counter
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import recall_score, precision_score, f1_score
+
+def make_base_preprocessing():
+    """Заполняем пустоты медианами и сохраняем названия столбцов."""
+    return SimpleImputer(strategy="median").set_output(transform="pandas")
 
 
-fitted, results = {}, []
-for name, grid in grids.items():
-    # Подбираем настройки только из сетки текущего алгоритма.
-    search = tune_pair(name, grid)
-    # best_estimator_ уже обучен заново на всех 25 участниках train.
-    fitted[name] = search.best_estimator_
-    # Из всех значений разброса выбираем строку лучшей конфигурации.
-    std = search.cv_results_["std_test_score"][search.best_index_]
-    # Собираем среднее, разброс и настройки в одну строку сравнения.
-    results.append([name, search.best_score_, std, search.best_params_])
+def make_variant_preprocessing(variant, scaler):
+    """Выбираем столбцы и способ изменения масштаба."""
+    from sklearn.compose import ColumnTransformer
+
+    # Во время обучения и прогноза берём одни и те же столбцы в одном порядке.
+    columns = NUMERIC_VARIANTS[variant]
+    transform = StandardScaler() if scaler == "StandardScaler" else "passthrough"
+    return ColumnTransformer(
+        [("num", transform, columns)], verbose_feature_names_out=False
+    ).set_output(transform="pandas")
+
+
+fold_features = []
+for train_idx, valid_idx in splits:
+    # В каждом проходе заново вычисляем медианы только по учебным строкам.
+    base = make_base_preprocessing()
+    A = base.fit_transform(X_train_raw.iloc[train_idx])
+    B = base.transform(X_train_raw.iloc[valid_idx])
+    y_tr = y_train_enc.iloc[train_idx]
+    y_va = y_train_enc.iloc[valid_idx]
+    assert A.index.equals(y_tr.index) and B.index.equals(y_va.index)
+    fold_features.append((A, B, y_tr, y_va))
+
+
+def prepare_variant_folds(variant, scaler):
+    """Готовим выбранный набор полей для всех проверок."""
+    prepared = []
+    for A, B, y_tr, y_va in fold_features:
+        preprocessing = make_variant_preprocessing(variant, scaler)
+        # На A запоминаем среднее и разброс. К B применяем уже найденные числа.
+        A_scaled = preprocessing.fit_transform(A)
+        B_scaled = preprocessing.transform(B)
+        prepared.append((A_scaled, B_scaled, y_tr, y_va))
+    return prepared
+
+
+# Смотрим на первый фолд. Число вопросов должно совпасть с числом ответов.
+A, B, y_tr, y_va = fold_features[0]
+print("Учимся:", A.shape, y_tr.shape, "Проверяем:", B.shape, y_va.shape)
+display(A.head(2))
 ```
 
-В столбце F1 CV ищем самое большое среднее. В std смотрим, насколько оценки отличались между группами. Побеждает лес со средним F1 около 0,881. Именно его передадим приложению.
-
-```python
-# Фиксируем победителя по фолдам до первого вызова predict на тестовых участниках.
-table = pd.DataFrame(results, columns=["model", "F1 CV", "std", "params"]).set_index("model")
-display(table)
-# idxmax возвращает название строки с самым большим F1. В этом примере получим Forest.
-winner = table["F1 CV"].idxmax()
-# По названию Forest достаём из словаря уже обученный лес.
-best = fitted[winner]
-print("Выбор по CV:", winner, best)
+```text
+Учимся: (2065, 12) (2065,) Проверяем: (660, 12) (660,)
 ```
 
 <table border="1" class="dataframe">
   <thead>
     <tr style="text-align: right;">
       <th></th>
-      <th>F1 CV</th>
-      <th>std</th>
-      <th>params</th>
-    </tr>
-    <tr>
-      <th>model</th>
-      <th></th>
-      <th></th>
-      <th></th>
+      <th>lw_x</th>
+      <th>lw_y</th>
+      <th>lw_z</th>
+      <th>lh_x</th>
+      <th>lh_y</th>
+      <th>lh_z</th>
+      <th>la_x</th>
+      <th>la_y</th>
+      <th>la_z</th>
+      <th>ra_x</th>
+      <th>ra_y</th>
+      <th>ra_z</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <th>Logistic</th>
-      <td>0.660504</td>
-      <td>0.016552</td>
-      <td>{'model__C': 10}</td>
+      <th>0</th>
+      <td>-0.941</td>
+      <td>0.168</td>
+      <td>0.215</td>
+      <td>-0.320</td>
+      <td>-0.789</td>
+      <td>-0.469</td>
+      <td>0.719</td>
+      <td>0.664</td>
+      <td>0.176</td>
+      <td>-0.809</td>
+      <td>0.570</td>
+      <td>0.219</td>
     </tr>
     <tr>
-      <th>SVM</th>
-      <td>0.868611</td>
-      <td>0.012485</td>
-      <td>{'model__C': 10, 'model__gamma': 'scale'}</td>
-    </tr>
-    <tr>
-      <th>Forest</th>
-      <td>0.881435</td>
-      <td>0.002840</td>
-      <td>{'model__max_depth': None, 'model__min_samples...</td>
+      <th>4</th>
+      <td>-0.578</td>
+      <td>0.063</td>
+      <td>-0.840</td>
+      <td>-0.449</td>
+      <td>-0.738</td>
+      <td>-0.449</td>
+      <td>0.121</td>
+      <td>0.996</td>
+      <td>0.023</td>
+      <td>-0.840</td>
+      <td>0.539</td>
+      <td>0.164</td>
     </tr>
   </tbody>
 </table>
 
-```text
-Выбор по CV: Forest Pipeline(steps=[('fill', SimpleImputer(strategy='median')),
-                ('scale', 'passthrough'),
-                ('model',
-                 RandomForestClassifier(n_estimators=120, random_state=42))])
+### Обучение и сравнение
+Вызов `score_folds(lambda: make_classifier(name, params), folds)` читаем так. На каждом проходе создаём новую модель с теми же настройками, учим её на A и предсказываем ответы для B. Функция `lambda` позволяет создавать модель заново внутри цикла.
+
+```python
+def score_folds(model_factory, folds):
+    """Получаем по одной строке результатов на каждую проверку."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory()
+        model.fit(A, y_tr)
+        elapsed = perf_counter() - started
+
+        # В predict передаём только вопросы. Ответы используем после прогноза.
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, **scores_activity(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
+
+
+def summarize_folds(scores):
+    """Для каждой метрики показываем среднее и разброс между проверками."""
+    summary = {}
+    for metric in METRIC_NAMES:
+        summary[metric] = scores[metric].mean()
+        summary["σ " + metric] = scores[metric].std(ddof=0)
+    return summary
+
+
+SCALING_MODELS = {
+    LR_NAME: lambda: LogisticRegression(max_iter=4000, random_state=SEED),
+    RF_NAME: lambda: RandomForestClassifier(n_estimators=64, random_state=SEED, n_jobs=2),
+}
+scaling_rows = []
+
+
+def compare_scaler(variant, scaler):
+    """Сравниваем две модели на одном и том же варианте таблицы."""
+    prepared = prepare_variant_folds(variant, scaler)
+    for name, factory in SCALING_MODELS.items():
+        scores = score_folds(factory, prepared)
+        scaling_rows.append({"Набор": variant, "Скалирование": scaler,
+                             "Модель": name, **summarize_folds(scores)})
+
+
+for variant in NUMERIC_VARIANTS:
+    compare_scaler(variant, "StandardScaler")
+    compare_scaler(variant, "Без изменения")
+display(pd.DataFrame(scaling_rows).round(4))
 ```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Набор</th>
+      <th>Скалирование</th>
+      <th>Модель</th>
+      <th>F1 macro</th>
+      <th>σ F1 macro</th>
+      <th>Accuracy</th>
+      <th>σ Accuracy</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>Все датчики</td>
+      <td>StandardScaler</td>
+      <td>Logistic</td>
+      <td>0.6599</td>
+      <td>0.0167</td>
+      <td>0.7363</td>
+      <td>0.0180</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>Все датчики</td>
+      <td>StandardScaler</td>
+      <td>Forest</td>
+      <td>0.8791</td>
+      <td>0.0057</td>
+      <td>0.8835</td>
+      <td>0.0058</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Все датчики</td>
+      <td>Без изменения</td>
+      <td>Logistic</td>
+      <td>0.6599</td>
+      <td>0.0160</td>
+      <td>0.7398</td>
+      <td>0.0182</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Все датчики</td>
+      <td>Без изменения</td>
+      <td>Forest</td>
+      <td>0.8795</td>
+      <td>0.0058</td>
+      <td>0.8838</td>
+      <td>0.0061</td>
+    </tr>
+  </tbody>
+</table>
+
+### Подбор настроек
+Сначала проверяем заранее выбранные параметры. Для каждой следующей попытки берём тот же набор строк. Сравнение будет честным, потому что между попытками меняются только параметры. В таблице каждая строка — одна попытка, а столбец σ показывает, насколько различались оценки на отдельных частях.
+
+```python
+import optuna
+optuna.logging.set_verbosity(optuna.logging.WARNING)
+
+# Для логистической регрессии и SVM выравниваем масштаб. Лесу оставляем исходные единицы.
+model_folds = {variant: prepare_variant_folds(variant, "StandardScaler")
+               for variant in NUMERIC_VARIANTS}
+
+
+raw_folds = {v: prepare_variant_folds(v, "Без изменения") for v in NUMERIC_VARIANTS}
+
+
+def tune_pair(name, variant):
+    """Подбираем параметры одной модели на одном наборе признаков."""
+    folds = raw_folds[variant] if name == RF_NAME else model_folds[variant]
+
+    def objective(trial):
+        # Одна попытка задаёт параметры, затем мы проверяем их на всех фолдах.
+        params = suggest_parameters(name, trial)
+        scores = score_folds(lambda: make_classifier(name, params), folds)
+        summary = summarize_folds(scores)
+        # Сохраняем отдельные проверки, чтобы можно было разобрать плохой результат.
+        trial.set_user_attr("fold_metrics", scores.reset_index().to_dict("records"))
+        trial.set_user_attr("summary", summary)
+        return summary[METRIC_NAMES[0]]
+
+    sampler = optuna.samplers.TPESampler(seed=SEED, n_startup_trials=4)
+    study = optuna.create_study(direction="maximize", sampler=sampler)
+    study.enqueue_trial(START_PARAMS[name])
+    for params in candidates[name][1:]:
+        study.enqueue_trial(params)
+    study.optimize(objective, n_trials=len(candidates[name]), n_jobs=1)
+    return study
+```
+
+```python
+studies = {}
+rows = []
+for name in START_PARAMS:
+    for variant in NUMERIC_VARIANTS:
+        study = tune_pair(name, variant)
+        studies[name, variant] = study
+        for trial in study.trials:
+            # В итоговой таблице сохраняем и оценки, и настройки для повторного обучения.
+            rows.append({"Модель": name, "Набор": variant, "Проба": trial.number,
+                         "Параметры": trial.params, **trial.user_attrs["summary"]})
+
+cv_results = pd.DataFrame(rows)
+# Показываем лучший результат каждой пары отдельно, чтобы видеть все модели.
+indices = cv_results.groupby(["Модель", "Набор"])[METRIC_NAMES[0]].idxmax()
+display(cv_results.loc[indices].drop(columns="Параметры").round(4))
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Модель</th>
+      <th>Набор</th>
+      <th>Проба</th>
+      <th>F1 macro</th>
+      <th>σ F1 macro</th>
+      <th>Accuracy</th>
+      <th>σ Accuracy</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>9</th>
+      <td>Forest</td>
+      <td>Все датчики</td>
+      <td>2</td>
+      <td>0.8814</td>
+      <td>0.0028</td>
+      <td>0.8849</td>
+      <td>0.0046</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Logistic</td>
+      <td>Все датчики</td>
+      <td>2</td>
+      <td>0.6605</td>
+      <td>0.0166</td>
+      <td>0.7362</td>
+      <td>0.0176</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>SVM</td>
+      <td>Все датчики</td>
+      <td>2</td>
+      <td>0.8686</td>
+      <td>0.0125</td>
+      <td>0.8746</td>
+      <td>0.0083</td>
+    </tr>
+  </tbody>
+</table>
+
+### Выбор и повторное обучение
+Теперь берём лучшую конфигурацию и учим её на всех учебных строках. В `final_pipeline` сохраняем три шага. Сначала заполняем пропуски, потом выбираем столбцы и меняем масштаб, затем получаем прогноз. В приложение передаём все три шага вместе.
+
+```python
+shortlist = cv_results.sort_values(
+    [METRIC_NAMES[0], METRIC_NAMES[1], "σ " + METRIC_NAMES[0]],
+    ascending=[False, False, True], kind="stable"
+)
+winner = shortlist.iloc[0]
+winner_name, winner_variant = winner[["Модель", "Набор"]]
+
+
+def make_final_pipeline(row):
+    """Восстанавливаем все шаги по одной строке таблицы результатов."""
+    return Pipeline([
+        ("base", make_base_preprocessing()),
+        ("variant", make_variant_preprocessing(row["Набор"], "Без изменения" if row["Модель"] == RF_NAME else "StandardScaler")),
+        ("model", make_classifier(row["Модель"], row["Параметры"])),
+    ])
+
+
+final_pipeline = make_final_pipeline(winner)
+final_pipeline.fit(X_train_raw, y_train_enc)
+# Срез до последнего шага показывает таблицу, которую получает классификатор.
+prepared_train = final_pipeline[:-1].transform(X_train_raw)
+print(winner_name, winner_variant, winner["Параметры"])
+display(prepared_train.head(2))
+```
+
+```text
+Forest Все датчики {'max_depth': None, 'min_samples_leaf': 1}
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>lw_x</th>
+      <th>lw_y</th>
+      <th>lw_z</th>
+      <th>lh_x</th>
+      <th>lh_y</th>
+      <th>lh_z</th>
+      <th>la_x</th>
+      <th>la_y</th>
+      <th>la_z</th>
+      <th>ra_x</th>
+      <th>ra_y</th>
+      <th>ra_z</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>-0.941</td>
+      <td>0.168</td>
+      <td>0.215</td>
+      <td>-0.320</td>
+      <td>-0.789</td>
+      <td>-0.469</td>
+      <td>0.719</td>
+      <td>0.664</td>
+      <td>0.176</td>
+      <td>-0.809</td>
+      <td>0.570</td>
+      <td>0.219</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>-0.641</td>
+      <td>-0.012</td>
+      <td>-0.840</td>
+      <td>-0.355</td>
+      <td>-0.777</td>
+      <td>-0.449</td>
+      <td>0.012</td>
+      <td>1.016</td>
+      <td>0.047</td>
+      <td>-0.746</td>
+      <td>0.719</td>
+      <td>0.039</td>
+    </tr>
+  </tbody>
+</table>
+
+Для экзамена оставляем четыре групповые проверки и все 11 комбинаций из исходной сетки. По столбцу F1 macro выбираем победителя. Для сравнения на тесте также обучаем лучшие версии двух остальных моделей.
+
+```python
+# Для каждой модели выбираем её лучшую попытку по проверкам внутри train.
+fitted = {winner_name: final_pipeline}
+for name in START_PARAMS:
+    if name != winner_name:
+        row = shortlist.loc[shortlist["Модель"] == name].iloc[0]
+        fitted[name] = make_final_pipeline(row).fit(X_train_raw, y_train_enc)
+
+best = final_pipeline
+# Перед первой проверкой на тесте сверяем порядок признаков и строк.
+prepared_test = final_pipeline[:-1].transform(X_test_raw)
+assert prepared_test.columns.equals(prepared_train.columns)
+assert prepared_test.index.equals(y_test_enc.index)
+assert np.isfinite(prepared_test.to_numpy()).all()
+display(shortlist[["Модель", "Параметры", "F1 macro", "σ F1 macro"]].round(4))
+```
+
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Модель</th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ F1 macro</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>9</th>
+      <td>Forest</td>
+      <td>{'max_depth': None, 'min_samples_leaf': 1}</td>
+      <td>0.8814</td>
+      <td>0.0028</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>SVM</td>
+      <td>{'C': 10, 'gamma': 'scale'}</td>
+      <td>0.8686</td>
+      <td>0.0125</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>Forest</td>
+      <td>{'max_depth': None, 'min_samples_leaf': 4}</td>
+      <td>0.8611</td>
+      <td>0.0111</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>Forest</td>
+      <td>{'max_depth': 10, 'min_samples_leaf': 1}</td>
+      <td>0.8591</td>
+      <td>0.0134</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>Forest</td>
+      <td>{'max_depth': 10, 'min_samples_leaf': 4}</td>
+      <td>0.8525</td>
+      <td>0.0121</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>SVM</td>
+      <td>{'C': 1, 'gamma': 'scale'}</td>
+      <td>0.8522</td>
+      <td>0.0107</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>SVM</td>
+      <td>{'C': 10, 'gamma': 0.03}</td>
+      <td>0.8471</td>
+      <td>0.0092</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>SVM</td>
+      <td>{'C': 1, 'gamma': 0.03}</td>
+      <td>0.8178</td>
+      <td>0.0061</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Logistic</td>
+      <td>{'C': 10}</td>
+      <td>0.6605</td>
+      <td>0.0166</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>Logistic</td>
+      <td>{'C': 1}</td>
+      <td>0.6599</td>
+      <td>0.0167</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>Logistic</td>
+      <td>{'C': 0.1}</td>
+      <td>0.6564</td>
+      <td>0.0204</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s8"></a>
 
@@ -1538,6 +1971,13 @@ plt.show()
       <td>0.125820</td>
     </tr>
     <tr>
+      <th>Forest</th>
+      <td>0.900517</td>
+      <td>0.897361</td>
+      <td>0.899556</td>
+      <td>0.900194</td>
+    </tr>
+    <tr>
       <th>Logistic</th>
       <td>0.749354</td>
       <td>0.665725</td>
@@ -1550,13 +1990,6 @@ plt.show()
       <td>0.898788</td>
       <td>0.900189</td>
       <td>0.903838</td>
-    </tr>
-    <tr>
-      <th>Forest</th>
-      <td>0.900517</td>
-      <td>0.897361</td>
-      <td>0.899556</td>
-      <td>0.900194</td>
     </tr>
   </tbody>
 </table>

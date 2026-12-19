@@ -30,7 +30,7 @@
 
 
 ## Одинаковые фолды и метрика
-Выбираем MAE, если промах на 10 единиц примерно вдвое дороже промаха на 5. Тогда разумная константа — медиана. Для квадратичной ошибки базовой константой служит среднее. sklearn максимизирует scoring, поэтому neg_mean_absolute_error нужно сменить знак ровно один раз. Для повторов клиентов замените KFold на GroupKFold и передайте groups в fit.
+Выбираем MAE, если промах на 10 единиц примерно вдвое дороже промаха на 5. Тогда разумная константа — медиана. Для квадратичной ошибки базовой константой служит среднее. Здесь считаем MAE напрямую. Для повторов клиентов используем GroupKFold и передаём groups в split.
 
 В каждой строке есть измерения и числовой ответ. Проверим, насколько точно по измерениям можно предсказать этот ответ. Ошибку будем считать в тех же единицах, что и сам ответ.
 
@@ -40,7 +40,7 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from sklearn.datasets import load_diabetes
-from sklearn.model_selection import train_test_split, KFold, GridSearchCV
+from sklearn.model_selection import train_test_split, KFold
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import StandardScaler, PolynomialFeatures
 from sklearn.dummy import DummyRegressor
@@ -64,53 +64,66 @@ cv = KFold(5, shuffle=True, random_state=42)
 Если одна настройка дала ошибки 30, 40 и 50 на трёх проверках, средняя ошибка равна 40. Функция делает то же на пяти частях и запоминает лучший вариант каждой модели.
 
 ```python
+from sklearn.base import clone
+from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import f1_score, mean_absolute_error
+from time import perf_counter
+
+def prepare_variant_folds(preprocessing):
+    """Готовим вопросы и ответы отдельно для каждой части."""
+    prepared = []
+    for i, j in cv.split(X_train, y_train):
+        # clone даёт чистую копию без медиан и средних прошлой проверки.
+        base = clone(preprocessing)
+        A = base.fit_transform(X_train.iloc[i], y_train.iloc[i])
+        B = base.transform(X_train.iloc[j])
+        prepared.append((A, B, y_train.iloc[i], y_train.iloc[j]))
+    return prepared
+
+
+def score_folds(model_factory, folds):
+    """Каждый раз обучаем новую модель на A и проверяем на B."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory().fit(A, y_tr)
+        elapsed = perf_counter() - started
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, METRIC: measure(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
+
+
+def summarize_folds(scores):
+    """Среднее показывает качество, а σ — насколько оно меняется между проверками."""
+    return {METRIC: scores[METRIC].mean(), "σ": scores[METRIC].std(ddof=0)}
+
+METRIC = "MAE"
+measure = mean_absolute_error
+
+def make_variant_preprocessing(scale):
+    # Для деревьев оставляем исходный масштаб чисел.
+    scaler = StandardScaler() if scale else "passthrough"
+    return Pipeline([("fill", SimpleImputer(strategy="median")), ("scale", scaler)])
+
+
+model_folds = {scale: prepare_variant_folds(make_variant_preprocessing(scale))
+               for scale in [True, False]}
 runs = {}
 
 
-def build_pipeline(model, scale):
-    """Собирает преобразования заново для каждой конфигурации."""
-    # Если scale=True, выравниваем масштаб чисел. Иначе просто передаём таблицу дальше.
-    scaler = StandardScaler() if scale else "passthrough"
-    return Pipeline(
-        # Заполняем пропуски, применяем выбранный масштаб и передаём числа регрессору.
-        [("fill", SimpleImputer(strategy="median")), ("scale", scaler), ("reg", model)]
-    )
-
-
 def compare(name, model, params, scale=False):
-    """Подбирает настройки на train и сохраняет лучший вариант для итоговой таблицы."""
-    # Создаём независимую цепочку для следующего кандидата.
-    pipeline = build_pipeline(model, scale)
-    # Например, max_depth превращается в reg__max_depth. reg — имя последнего шага.
-    grid = {"reg__" + param: values for param, values in params.items()}
-    # Создаём объект поиска. Сам перебор начнётся только при вызове fit.
-    search = GridSearchCV(
-        # Отрицательная MAE позволяет поиску выбрать минимальную ошибку через максимум оценки.
-        pipeline, grid, cv=cv, scoring="neg_mean_absolute_error", error_score="raise"
-    )
-    # Пробуем настройки на учебных строках. Лучший вариант автоматически обучается ещё раз на всей учебной части.
-    search.fit(X_train, y_train)
-    # Сохраняем результат под названием модели. Так после цикла можно вернуться к любому варианту.
-    runs[name] = search
-    # Это номер строки в таблице испытаний. По нему найдём разброс оценок именно лучшего варианта.
-    index = search.best_index_
-    print(name, "MAE", round(-search.best_score_, 4), search.best_params_)
-    print("Разброс", round(search.cv_results_["std_test_score"][index], 4))
+    # Для каждого сочетания настроек используем те же проверочные строки.
+    rows = []
+    for settings in ParameterGrid(params):
+        scores = score_folds(lambda: clone(model).set_params(**settings), model_folds[scale])
+        rows.append({"Параметры": settings, **summarize_folds(scores)})
+    table = pd.DataFrame(rows).sort_values(METRIC, ascending=METRIC == "MAE", kind="stable")
+    winner = table.iloc[0]
+    # Пока сохраняем только настройки. На всех строках обучим победителя один раз.
+    runs[name] = {METRIC: winner[METRIC], "scale": scale,
+                  "model": clone(model).set_params(**winner["Параметры"])}
+    display(table.round(4))
 
-
-display(y_train.describe())
-```
-
-```text
-count    353.000000
-mean     153.736544
-std       78.061902
-min       25.000000
-25%       86.000000
-50%      142.000000
-75%      214.000000
-max      346.000000
-Name: target, dtype: float64
 ```
 
 Всем назначаем одно число — медиану учебных ответов. Например, для 10, 12 и 200 это 12. Проверяем, насколько точнее можно предсказывать с помощью признаков.
@@ -120,10 +133,24 @@ Name: target, dtype: float64
 compare("База", DummyRegressor(strategy="median"), {})
 ```
 
-```text
-База MAE 66.4711 {}
-Разброс 4.8025
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{}</td>
+      <td>66.4711</td>
+      <td>4.8025</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s2"></a>
 
@@ -138,10 +165,24 @@ compare("База", DummyRegressor(strategy="median"), {})
 compare("OLS", LinearRegression(), {}, scale=False)
 ```
 
-```text
-OLS MAE 45.0482 {}
-Разброс 1.7725
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>{}</td>
+      <td>45.0482</td>
+      <td>1.7725</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s3"></a>
 
@@ -156,10 +197,48 @@ OLS MAE 45.0482 {}
 compare("Ridge", Ridge(), {"alpha": [0.01, 1, 10, 100, 1000]}, scale=True)
 ```
 
-```text
-Ridge MAE 44.9989 {'reg__alpha': 1}
-Разброс 1.8079
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>1</th>
+      <td>{'alpha': 1}</td>
+      <td>44.9989</td>
+      <td>1.8079</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'alpha': 0.01}</td>
+      <td>45.0475</td>
+      <td>1.7729</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'alpha': 10}</td>
+      <td>45.0604</td>
+      <td>1.9512</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'alpha': 100}</td>
+      <td>46.0474</td>
+      <td>2.8687</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'alpha': 1000}</td>
+      <td>55.2108</td>
+      <td>4.9300</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s4"></a>
 
@@ -174,10 +253,48 @@ Lasso может сделать коэффициент ровно нулевым
 compare("Lasso", Lasso(max_iter=20000), {"alpha": [0.01, 0.1, 1, 5, 20]}, scale=True)
 ```
 
-```text
-Lasso MAE 44.9556 {'reg__alpha': 0.1}
-Разброс 1.8367
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>1</th>
+      <td>{'alpha': 0.1}</td>
+      <td>44.9556</td>
+      <td>1.8367</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'alpha': 0.01}</td>
+      <td>45.0404</td>
+      <td>1.7787</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'alpha': 1}</td>
+      <td>45.1358</td>
+      <td>1.9912</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'alpha': 5}</td>
+      <td>46.5690</td>
+      <td>2.7785</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'alpha': 20}</td>
+      <td>53.0989</td>
+      <td>4.4491</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s5"></a>
 
@@ -199,10 +316,54 @@ compare(
 )
 ```
 
-```text
-ElasticNet MAE 45.0171 {'reg__alpha': 0.1, 'reg__l1_ratio': 0.8}
-Разброс 1.913
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>1</th>
+      <td>{'alpha': 0.1, 'l1_ratio': 0.8}</td>
+      <td>45.0171</td>
+      <td>1.9130</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'alpha': 0.1, 'l1_ratio': 0.2}</td>
+      <td>45.1546</td>
+      <td>2.1086</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'alpha': 1, 'l1_ratio': 0.8}</td>
+      <td>45.7906</td>
+      <td>2.5583</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'alpha': 1, 'l1_ratio': 0.2}</td>
+      <td>48.0683</td>
+      <td>3.6898</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'alpha': 5, 'l1_ratio': 0.8}</td>
+      <td>50.3896</td>
+      <td>4.4549</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'alpha': 5, 'l1_ratio': 0.2}</td>
+      <td>56.1937</td>
+      <td>5.0241</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s6"></a>
 
@@ -217,10 +378,36 @@ ElasticNet MAE 45.0171 {'reg__alpha': 0.1, 'reg__l1_ratio': 0.8}
 compare("Huber", HuberRegressor(max_iter=1000), {"epsilon": [1.2, 1.5, 2]}, scale=True)
 ```
 
-```text
-Huber MAE 45.0519 {'reg__epsilon': 2}
-Разброс 1.7853
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>2</th>
+      <td>{'epsilon': 2}</td>
+      <td>45.0519</td>
+      <td>1.7853</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'epsilon': 1.5}</td>
+      <td>45.1838</td>
+      <td>1.6465</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'epsilon': 1.2}</td>
+      <td>45.3971</td>
+      <td>1.4577</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s7"></a>
 
@@ -231,22 +418,48 @@ Huber MAE 45.0519 {'reg__epsilon': 2}
 Для двух полей x и y модель дополнительно получит x², x·y и y². Например, произведение длины и ширины даёт площадь. Так модель может учитывать совместное действие двух признаков.
 
 ```python
-# Префикс ridge__ адресует внутреннюю регрессию. Код сравнения добавит внешний префикс reg__.
+# Префикс ridge__ адресует внутреннюю регрессию. Так меняем alpha у Ridge внутри вложенной цепочки.
 compare(
     "Polynomial",
     # Добавляем квадраты и произведения, затем выравниваем шкалы новых полей.
     make_pipeline(PolynomialFeatures(2, include_bias=False), StandardScaler(), Ridge()),
-    # Двойной префикс после сборки сетки направит alpha в Ridge вложенной цепочки.
+    # ridge__alpha меняет силу штрафа у шага Ridge внутри цепочки.
     {"ridge__alpha": [10, 100, 1000]},
     # Стандартизируем поля внутри каждого фолда до обучения модели.
     scale=True,
 )
 ```
 
-```text
-Polynomial MAE 46.3608 {'reg__ridge__alpha': 100}
-Разброс 2.0183
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>1</th>
+      <td>{'ridge__alpha': 100}</td>
+      <td>46.3608</td>
+      <td>2.0183</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'ridge__alpha': 10}</td>
+      <td>46.7298</td>
+      <td>2.2563</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'ridge__alpha': 1000}</td>
+      <td>54.5098</td>
+      <td>4.1890</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s8"></a>
 
@@ -268,10 +481,54 @@ compare(
 )
 ```
 
-```text
-KNN MAE 47.5883 {'reg__n_neighbors': 15, 'reg__weights': 'distance'}
-Разброс 4.0374
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>3</th>
+      <td>{'n_neighbors': 15, 'weights': 'distance'}</td>
+      <td>47.5883</td>
+      <td>4.0374</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'n_neighbors': 15, 'weights': 'uniform'}</td>
+      <td>47.9985</td>
+      <td>4.0620</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'n_neighbors': 35, 'weights': 'distance'}</td>
+      <td>49.0221</td>
+      <td>3.8567</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'n_neighbors': 5, 'weights': 'distance'}</td>
+      <td>49.2674</td>
+      <td>4.0646</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'n_neighbors': 5, 'weights': 'uniform'}</td>
+      <td>49.4423</td>
+      <td>4.0527</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'n_neighbors': 35, 'weights': 'uniform'}</td>
+      <td>49.4847</td>
+      <td>3.8604</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s9"></a>
 
@@ -293,10 +550,90 @@ compare(
 )
 ```
 
-```text
-SVR MAE 44.9418 {'reg__C': 100, 'reg__epsilon': 15, 'reg__gamma': 0.01}
-Разброс 1.9614
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>7</th>
+      <td>{'C': 100, 'epsilon': 15, 'gamma': 0.01}</td>
+      <td>44.9418</td>
+      <td>1.9614</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>{'C': 100, 'epsilon': 5, 'gamma': 0.01}</td>
+      <td>45.3289</td>
+      <td>1.8706</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>{'C': 500, 'epsilon': 15, 'gamma': 0.01}</td>
+      <td>45.4527</td>
+      <td>1.9190</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>{'C': 500, 'epsilon': 5, 'gamma': 0.01}</td>
+      <td>45.8799</td>
+      <td>2.1759</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>{'C': 100, 'epsilon': 15, 'gamma': 'scale'}</td>
+      <td>46.7417</td>
+      <td>3.3052</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>{'C': 100, 'epsilon': 5, 'gamma': 'scale'}</td>
+      <td>47.0914</td>
+      <td>3.7566</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'C': 10, 'epsilon': 15, 'gamma': 'scale'}</td>
+      <td>47.9858</td>
+      <td>3.6775</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'C': 10, 'epsilon': 5, 'gamma': 'scale'}</td>
+      <td>48.0281</td>
+      <td>3.5893</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'C': 10, 'epsilon': 5, 'gamma': 0.01}</td>
+      <td>49.4312</td>
+      <td>3.8055</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>{'C': 500, 'epsilon': 15, 'gamma': 'scale'}</td>
+      <td>49.9059</td>
+      <td>3.7877</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>{'C': 500, 'epsilon': 5, 'gamma': 'scale'}</td>
+      <td>50.1423</td>
+      <td>3.9486</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>{'C': 10, 'epsilon': 15, 'gamma': 0.01}</td>
+      <td>50.2048</td>
+      <td>3.8655</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s10"></a>
 
@@ -318,10 +655,42 @@ compare(
 )
 ```
 
-```text
-Tree MAE 51.4161 {'reg__max_depth': 6, 'reg__min_samples_leaf': 20}
-Разброс 3.1186
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>3</th>
+      <td>{'max_depth': 6, 'min_samples_leaf': 20}</td>
+      <td>51.4161</td>
+      <td>3.1186</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'max_depth': 3, 'min_samples_leaf': 20}</td>
+      <td>51.8003</td>
+      <td>3.1792</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'max_depth': 3, 'min_samples_leaf': 5}</td>
+      <td>52.6609</td>
+      <td>4.5711</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'max_depth': 6, 'min_samples_leaf': 5}</td>
+      <td>55.2180</td>
+      <td>4.6819</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s11"></a>
 
@@ -343,10 +712,42 @@ compare(
 )
 ```
 
-```text
-Forest MAE 47.7586 {'reg__max_features': 1.0, 'reg__min_samples_leaf': 10}
-Разброс 2.9889
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>3</th>
+      <td>{'max_features': 1.0, 'min_samples_leaf': 10}</td>
+      <td>47.7586</td>
+      <td>2.9889</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'max_features': 0.6, 'min_samples_leaf': 2}</td>
+      <td>47.8529</td>
+      <td>3.3015</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'max_features': 0.6, 'min_samples_leaf': 10}</td>
+      <td>47.8772</td>
+      <td>3.3015</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'max_features': 1.0, 'min_samples_leaf': 2}</td>
+      <td>48.4538</td>
+      <td>2.5341</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="s12"></a>
 
@@ -369,10 +770,42 @@ compare(
 )
 ```
 
-```text
-Boosting MAE 47.6528 {'reg__learning_rate': 0.1, 'reg__n_estimators': 120}
-Разброс 4.0005
-```
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>3</th>
+      <td>{'learning_rate': 0.1, 'n_estimators': 120}</td>
+      <td>47.6528</td>
+      <td>4.0005</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>{'learning_rate': 0.03, 'n_estimators': 120}</td>
+      <td>48.2338</td>
+      <td>3.7187</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>{'learning_rate': 0.1, 'n_estimators': 50}</td>
+      <td>48.2850</td>
+      <td>4.2293</td>
+    </tr>
+    <tr>
+      <th>0</th>
+      <td>{'learning_rate': 0.03, 'n_estimators': 50}</td>
+      <td>51.5224</td>
+      <td>3.8958</td>
+    </tr>
+  </tbody>
+</table>
 
 <a name="diag"></a>
 
@@ -389,11 +822,16 @@ MAE — средний модуль ошибки, RMSE возвращает ко
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 # Убираем минус у ошибки и сортируем от наименьшей MAE к наибольшей.
-scores = pd.Series({k: -r.best_score_ for k, r in runs.items()}).sort_values()
+scores = pd.Series({name: row[METRIC] for name, row in runs.items()})
+scores = scores.sort_values(ascending=METRIC == "MAE")
 display(scores)
-# По имени первой строки извлекаем уже обученную модель победителя.
-best = runs[scores.index[0]].best_estimator_
-# Даём модели только вопросы из теста. Её ответы записываем в pred, чтобы сравнить с y_test.
+winner = runs[scores.index[0]]
+# Повторяем подготовку на всех учебных строках с выбранными настройками.
+final_pipeline = Pipeline([
+    ("variant", make_variant_preprocessing(winner["scale"])),
+    ("model", winner["model"]),
+])
+best = final_pipeline.fit(X_train, y_train)
 pred = best.predict(X_test)
 # Например, при факте 100 и прогнозе 80 получим +20. Значит, прогноз занизил ответ на 20.
 err = y_test - pred
@@ -534,9 +972,10 @@ for model in [linear, logged]:
 ```
 
 ```text
-Pipeline 45.0604351940748
+Pipeline
 ```
 
 ```text
+45.0604351940748
 TransformedTargetRegressor 45.932141614562376
 ```

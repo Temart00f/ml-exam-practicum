@@ -6,6 +6,19 @@
 
 Открывайте разделы прямо на GitHub. Код, результаты выполнения, таблицы и рисунки уже на странице. Для поиска по открытой главе нажмите **Ctrl + F** и введите имя метода или параметра.
 
+## Как читать рядом с Pracs5
+
+Ближе всего к задаче про грибы [разбор редкого класса](read/07_Models.md). Вместо ядовитого гриба здесь ищем заявку с нарушением. В обоих случаях важно пропустить как можно меньше опасных объектов.
+
+| Этап в warcraft.ipynb | Где смотрим тот же шаг |
+|---|---|
+| [2.3. Скалирование данных](https://github.com/terracodum/Pracs5/blob/main/warcraft.ipynb#toc2_3_) | [Подготовка A, B, y_tr, y_va и вызов score_folds](read/07_Models.md#s2) |
+| [4.1. Пробы Optuna](https://github.com/terracodum/Pracs5/blob/main/warcraft.ipynb#toc4_1_) | [START_PARAMS, suggest_parameters и tune_pair](read/07_Models.md#s3) |
+| [4.2. Обучение победителя](https://github.com/terracodum/Pracs5/blob/main/warcraft.ipynb#toc4_2_) | [Выбор из cv_results и сборка final_pipeline в отчёте](read/Report_01.md#s7) |
+| [5.1. Проверка на тесте](https://github.com/terracodum/Pracs5/blob/main/warcraft.ipynb#toc5_1_) | [Метрики и матрица ошибок для четырёх действий](read/Report_01.md#s8) |
+
+В главе 07 проверяем 3 модели на 2 наборах признаков, по 8 попыток и 5 фолдов. В отчёте делим по людям и проверяем все 11 сочетаний параметров на 4 групповых фолдах. В [быстром старте](read/00_Start.md#s3) тот же цикл можно разобрать на маленькой таблице без Optuna.
+
 ## Как узнать свой вариант по условию
 
 | Если в задании сказано… | Что попробовать и где посмотреть код |
@@ -14,7 +27,7 @@
 | «Найдите аномальные объекты» | [IQR, Z-score и IsolationForest](read/06_Preprocessing.md#s3) |
 | «Много категорий, в тесте новые значения» | [One-Hot, Ordinal и Target](read/06_Preprocessing.md#s4) · [Частоты и CatBoost](read/06_Preprocessing.md#s5) |
 | «Пропустить опасный объект дороже» | [Наивный прогноз и веса](read/07_Models.md#s1) · [Порог и стоимость](read/07_Models.md#s4) |
-| «Подберите параметры нескольких моделей» | [GridSearchCV с группами](read/Report_01.md#s7) · [Optuna и XGBoost](read/07_Models.md#s3) |
+| «Подберите параметры нескольких моделей» | [Перебор с группами](read/Report_01.md#s7) · [Optuna и XGBoost](read/07_Models.md#s3) |
 | «Можно проверить только 30 заявок» | [Precision@K, Gain и Lift](read/07_Models.md#s5) |
 | «Нужно предсказать следующий день» | [Лаги, скользящее среднее, сезонная база, Ridge и лес](read/08_Scenarios.md#s1) |
 | «Несколько событий на клиента» | [JSON, агрегаты и сдвиг по клиентам](read/08_Scenarios.md#s2) · [Групповое разделение](read/01_Data.md#s3) |

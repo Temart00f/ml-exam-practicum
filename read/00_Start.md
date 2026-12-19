@@ -6,12 +6,12 @@
 
 - [1. Рабочий шаблон для двух типов задач](#s1)
 - [2. Подготовка](#s2)
-- [3. Три модели одной командой](#s3)
+- [3. Сравнение трёх моделей по фолдам](#s3)
 - [4. Контроль](#s4)
 - [5. Выгрузка и контрольное чтение](#s5)
 - [Регрессия · готовый второй проход](#s6)
 - [2. Подготовка](#s7)
-- [3. Три модели одной командой](#s8)
+- [3. Сравнение трёх моделей по фолдам](#s8)
 - [4. Контроль](#s9)
 - [5. Выгрузка и контрольное чтение](#s10)
 - [Если появилась ошибка](#s11)
@@ -64,7 +64,7 @@
 import pandas as pd
 import numpy as np
 from sklearn.datasets import load_iris, load_diabetes
-from sklearn.model_selection import train_test_split, KFold, StratifiedKFold, GridSearchCV
+from sklearn.model_selection import train_test_split, KFold, StratifiedKFold
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -172,144 +172,159 @@ print(numbers, categories)
 <a name="s3"></a>
 
 
-## 3. Три модели одной командой
-В списке сеток каждая модель получает собственные параметры. Первый кандидат — линейный ориентир, второй объясним порогами, третий усредняет деревья. При большом числе комбинаций используйте RandomizedSearchCV с n_iter и random_state. Не запускайте одновременно все ядра на двух уровнях. Для сдачи лучше иметь полностью выполненную небольшую сетку.
+## 3. Сравнение трёх моделей по фолдам
+Сначала проверим несколько настроек каждой модели. В таблице будет одна строка на каждую попытку. Для классификации выбираем наибольший F1, для регрессии — наименьшую MAE.
 
 Как выбрать модель, если правильные ответы теста пока трогать нельзя? Делим 119 учебных строк на четыре части. Три части показываем модели с ответами, на четвёртой проверяем её прогнозы. Повторяем четыре раза, каждый раз меняя проверочную часть. Одна такая часть называется фолдом.
 
 ```python
-# Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
-if classification:
-    # Увеличиваем предел числа итераций для сходимости оптимизатора.
-    linear = LogisticRegression(max_iter=2000)
-    # Дерево учится разделять классы порогами признаков.
-    tree = DecisionTreeClassifier(random_state=42)
-    # Лес усредняет оценки нескольких деревьев, уменьшая зависимость от одного разбиения.
-    forest = RandomForestClassifier(random_state=42, n_estimators=80)
-    # model — имя шага, C — настройка модели. Два подчёркивания соединяют эти имена.
-    strength = "model__C"
-    # Каждый из четырёх фолдов сохраняет примерно те же пропорции классов.
-    cv = StratifiedKFold(4, shuffle=True, random_state=42)
-    # Считаем F1 каждого вида отдельно, складываем и делим на число видов. Редкий вид так же важен, как частый.
-    scoring = "f1_macro"
-else:
-    # Ridge сжимает большие коэффициенты квадратичным штрафом.
-    linear = Ridge()
-    # В каждом листе регрессор по умолчанию выдаёт среднее значение цели.
-    tree = DecisionTreeRegressor(random_state=42)
-    # Регрессионный лес усредняет числовые прогнозы деревьев.
-    forest = RandomForestRegressor(random_state=42, n_estimators=80)
-    # Так поиск поймёт, что нужно менять параметр alpha у модели внутри шага model.
-    strength = "model__alpha"
-    # Перемешиваем независимые наблюдения перед делением на четыре части.
-    cv = KFold(4, shuffle=True, random_state=42)
-    # Поиск выбирает максимум. Поэтому перед ошибкой ставят минус, чтобы −10 оказалось лучше −20.
-    scoring = "neg_mean_absolute_error"
+from sklearn.base import clone
+from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import f1_score, mean_absolute_error
+from time import perf_counter
 
-# Связываем подготовку и обучение. На каждом фолде они будут выполняться вместе.
-pipeline = Pipeline([("prep", prep), ("model", linear)])
-# Каждый словарь ниже отвечает за одну модель. В квадратных скобках перечислены значения, которые надо попробовать.
-grid = [
-    # Ключ strength подставляет C или alpha в зависимости от задачи.
-    {"model": [linear], strength: [0.1, 1, 10]},
-    # Сравниваем деревья с ограничениями глубины в три и шесть уровней.
-    {"model": [tree], "model__max_depth": [3, 6]},
-    # Задаём минимальное число обучающих строк в конечном листе.
-    {"model": [forest], "model__min_samples_leaf": [1, 4]},
-]
-# Создаём объект поиска. Сам перебор начнётся только при вызове fit.
-search = GridSearchCV(
-    # Сохраняем оценки на обучении для сравнения с валидацией.
-    pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
-)
-# Пробуем настройки на учебных строках. Лучший вариант автоматически обучается ещё раз на всей учебной части.
-search.fit(X_train, y_train)
-# В таблице test означает валидационный фолд, rank=1 соответствует лучшему среднему.
-cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
-display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
-print("Лучшие параметры", search.best_params_)
+def prepare_variant_folds(preprocessing):
+    """Готовим вопросы и ответы отдельно для каждой части."""
+    prepared = []
+    for i, j in cv.split(X_train, y_train):
+        # clone даёт чистую копию без медиан и средних прошлой проверки.
+        base = clone(preprocessing)
+        A = base.fit_transform(X_train.iloc[i], y_train.iloc[i])
+        B = base.transform(X_train.iloc[j])
+        prepared.append((A, B, y_train.iloc[i], y_train.iloc[j]))
+    return prepared
+
+
+def score_folds(model_factory, folds):
+    """Каждый раз обучаем новую модель на A и проверяем на B."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory().fit(A, y_tr)
+        elapsed = perf_counter() - started
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, METRIC: measure(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
+
+
+def summarize_folds(scores):
+    """Среднее показывает качество, а σ — насколько оно меняется между проверками."""
+    return {METRIC: scores[METRIC].mean(), "σ": scores[METRIC].std(ddof=0)}
+
+SEED = 42
+if classification:
+    cv = StratifiedKFold(4, shuffle=True, random_state=SEED)
+    METRIC = "F1 macro"
+    def measure(actual, predicted):
+        return f1_score(actual, predicted, average="macro")
+    models = {
+        "Логистическая регрессия": (LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+        "Дерево": (DecisionTreeClassifier(random_state=SEED), {"max_depth": [3, 6]}),
+        "Лес": (RandomForestClassifier(n_estimators=80, random_state=SEED), {"min_samples_leaf": [1, 4]}),
+    }
+else:
+    cv = KFold(4, shuffle=True, random_state=SEED)
+    METRIC = "MAE"
+    measure = mean_absolute_error
+    models = {
+        "Ridge": (Ridge(), {"alpha": [0.1, 1, 10]}),
+        "Дерево": (DecisionTreeRegressor(random_state=SEED), {"max_depth": [3, 6]}),
+        "Лес": (RandomForestRegressor(n_estimators=80, random_state=SEED), {"min_samples_leaf": [1, 4]}),
+    }
+
+
+def make_model(name, params):
+    # Копируем только выбранный алгоритм и задаём настройки текущей попытки.
+    return clone(models[name][0]).set_params(**params)
+
+
+folds = prepare_variant_folds(prep)
+rows = []
+for name, (model, grid) in models.items():
+    for params in ParameterGrid(grid):
+        # Новая модель создаётся отдельно для каждой проверки.
+        scores = score_folds(lambda: make_model(name, params), folds)
+        rows.append({"Модель": name, "Параметры": params, **summarize_folds(scores)})
+
+cv_results = pd.DataFrame(rows).sort_values(METRIC, ascending=not classification, kind="stable")
+display(cv_results.round(4))
+winner = cv_results.iloc[0]
+print(winner["Модель"], winner["Параметры"])
+
 ```
 
 <table border="1" class="dataframe">
   <thead>
     <tr style="text-align: right;">
       <th></th>
-      <th>params</th>
-      <th>mean_train_score</th>
-      <th>mean_test_score</th>
-      <th>std_test_score</th>
-      <th>rank_test_score</th>
+      <th>Модель</th>
+      <th>Параметры</th>
+      <th>F1 macro</th>
+      <th>σ</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <th>1</th>
-      <td>{'model': LogisticRegression(max_iter=2000), '...</td>
-      <td>0.960456</td>
-      <td>0.964110</td>
-      <td>0.044989</td>
-      <td>1</td>
+      <td>Логистическая регрессия</td>
+      <td>{'C': 1}</td>
+      <td>0.9641</td>
+      <td>0.0450</td>
     </tr>
     <tr>
       <th>2</th>
-      <td>{'model': LogisticRegression(max_iter=2000), '...</td>
-      <td>0.980267</td>
-      <td>0.947275</td>
-      <td>0.040815</td>
-      <td>2</td>
+      <td>Логистическая регрессия</td>
+      <td>{'C': 10}</td>
+      <td>0.9473</td>
+      <td>0.0408</td>
     </tr>
     <tr>
       <th>5</th>
-      <td>{'model': RandomForestClassifier(n_estimators=...</td>
-      <td>1.000000</td>
-      <td>0.928758</td>
-      <td>0.047972</td>
-      <td>3</td>
+      <td>Лес</td>
+      <td>{'min_samples_leaf': 1}</td>
+      <td>0.9288</td>
+      <td>0.0480</td>
     </tr>
     <tr>
       <th>6</th>
-      <td>{'model': RandomForestClassifier(n_estimators=...</td>
-      <td>0.980267</td>
-      <td>0.928758</td>
-      <td>0.047972</td>
-      <td>3</td>
+      <td>Лес</td>
+      <td>{'min_samples_leaf': 4}</td>
+      <td>0.9288</td>
+      <td>0.0480</td>
     </tr>
     <tr>
       <th>3</th>
-      <td>{'model': DecisionTreeClassifier(random_state=...</td>
-      <td>0.983094</td>
-      <td>0.928372</td>
-      <td>0.058734</td>
-      <td>5</td>
+      <td>Дерево</td>
+      <td>{'max_depth': 3}</td>
+      <td>0.9284</td>
+      <td>0.0587</td>
     </tr>
     <tr>
       <th>4</th>
-      <td>{'model': DecisionTreeClassifier(random_state=...</td>
-      <td>1.000000</td>
-      <td>0.920277</td>
-      <td>0.043307</td>
-      <td>6</td>
+      <td>Дерево</td>
+      <td>{'max_depth': 6}</td>
+      <td>0.9203</td>
+      <td>0.0433</td>
     </tr>
     <tr>
       <th>0</th>
-      <td>{'model': LogisticRegression(max_iter=2000), '...</td>
-      <td>0.924048</td>
-      <td>0.913878</td>
-      <td>0.059346</td>
-      <td>7</td>
+      <td>Логистическая регрессия</td>
+      <td>{'C': 0.1}</td>
+      <td>0.9139</td>
+      <td>0.0593</td>
     </tr>
   </tbody>
 </table>
 
 ```text
-Лучшие параметры {'model': LogisticRegression(max_iter=2000), 'model__C': 1}
+Логистическая регрессия {'C': 1}
 ```
 
 <a name="s4"></a>
 
 
 ## 4. Контроль
-mean_test_score в таблице выше относится к фолдам внутри train. Отложенная выборка появляется ниже. Большой разрыв train и CV подсказывает проверить переобучение. При отрицательной MAE значение −40 лучше −60. Для отчёта выводите ошибку с положительным знаком.
+Смотрим на первую строку таблицы. Повторяем её настройки и заново учимся на всех учебных строках. Только теперь проверяем результат на отложенных данных.
 
 Прочитай строку класса 1. В столбце support стоит 10, то есть в тесте десять цветов этого вида. Recall 0,90 означает, что модель узнала девять из них. Precision 0,90 означает, что из десяти цветов, которым модель присвоила код 1, девять действительно относятся к этому виду.
 
@@ -322,9 +337,11 @@ from sklearn.metrics import (
     r2_score,
 )
 
-# Забираем готовую модель вместе с правилами заполнения пропусков и обработки столбцов.
-best = search.best_estimator_
-# Даём модели только вопросы из теста. Её ответы записываем в pred, чтобы сравнить с y_test.
+final_pipeline = Pipeline([
+    ("base", prep),
+    ("model", make_model(winner["Модель"], winner["Параметры"])),
+])
+best = final_pipeline.fit(X_train, y_train)
 pred = best.predict(X_test)
 if classification:
     print(classification_report(y_test, pred, zero_division=0))
@@ -447,7 +464,7 @@ with TemporaryDirectory() as folder:
 import pandas as pd
 import numpy as np
 from sklearn.datasets import load_iris, load_diabetes
-from sklearn.model_selection import train_test_split, KFold, StratifiedKFold, GridSearchCV
+from sklearn.model_selection import train_test_split, KFold, StratifiedKFold
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
@@ -573,144 +590,159 @@ print(numbers, categories)
 <a name="s8"></a>
 
 
-## 3. Три модели одной командой
-В списке сеток каждая модель получает собственные параметры. Первый кандидат — линейный ориентир, второй объясним порогами, третий усредняет деревья. При большом числе комбинаций используйте RandomizedSearchCV с n_iter и random_state. Не запускайте одновременно все ядра на двух уровнях. Для сдачи лучше иметь полностью выполненную небольшую сетку.
+## 3. Сравнение трёх моделей по фолдам
+Сначала проверим несколько настроек каждой модели. В таблице будет одна строка на каждую попытку. Для классификации выбираем наибольший F1, для регрессии — наименьшую MAE.
 
-Здесь побеждает модель с меньшей ошибкой. В таблице поиска у ошибки стоит минус, потому что sklearn выбирает самое большое значение. Из −43 и −60 выиграет −43. В обычных единицах это ошибка 43.
+Сравниваем ошибки в единицах цели. Из двух вариантов с ошибками 43 и 60 выберем 43.
 
 ```python
-# Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
-if classification:
-    # Увеличиваем предел числа итераций для сходимости оптимизатора.
-    linear = LogisticRegression(max_iter=2000)
-    # Дерево учится разделять классы порогами признаков.
-    tree = DecisionTreeClassifier(random_state=42)
-    # Лес усредняет оценки нескольких деревьев, уменьшая зависимость от одного разбиения.
-    forest = RandomForestClassifier(random_state=42, n_estimators=80)
-    # model — имя шага, C — настройка модели. Два подчёркивания соединяют эти имена.
-    strength = "model__C"
-    # Каждый из четырёх фолдов сохраняет примерно те же пропорции классов.
-    cv = StratifiedKFold(4, shuffle=True, random_state=42)
-    # Считаем F1 каждого вида отдельно, складываем и делим на число видов. Редкий вид так же важен, как частый.
-    scoring = "f1_macro"
-else:
-    # Ridge сжимает большие коэффициенты квадратичным штрафом.
-    linear = Ridge()
-    # В каждом листе регрессор по умолчанию выдаёт среднее значение цели.
-    tree = DecisionTreeRegressor(random_state=42)
-    # Регрессионный лес усредняет числовые прогнозы деревьев.
-    forest = RandomForestRegressor(random_state=42, n_estimators=80)
-    # Так поиск поймёт, что нужно менять параметр alpha у модели внутри шага model.
-    strength = "model__alpha"
-    # Перемешиваем независимые наблюдения перед делением на четыре части.
-    cv = KFold(4, shuffle=True, random_state=42)
-    # Поиск выбирает максимум. Поэтому перед ошибкой ставят минус, чтобы −10 оказалось лучше −20.
-    scoring = "neg_mean_absolute_error"
+from sklearn.base import clone
+from sklearn.model_selection import ParameterGrid
+from sklearn.metrics import f1_score, mean_absolute_error
+from time import perf_counter
 
-# Связываем подготовку и обучение. На каждом фолде они будут выполняться вместе.
-pipeline = Pipeline([("prep", prep), ("model", linear)])
-# Каждый словарь ниже отвечает за одну модель. В квадратных скобках перечислены значения, которые надо попробовать.
-grid = [
-    # Ключ strength подставляет C или alpha в зависимости от задачи.
-    {"model": [linear], strength: [0.1, 1, 10]},
-    # Сравниваем деревья с ограничениями глубины в три и шесть уровней.
-    {"model": [tree], "model__max_depth": [3, 6]},
-    # Задаём минимальное число обучающих строк в конечном листе.
-    {"model": [forest], "model__min_samples_leaf": [1, 4]},
-]
-# Создаём объект поиска. Сам перебор начнётся только при вызове fit.
-search = GridSearchCV(
-    # Сохраняем оценки на обучении для сравнения с валидацией.
-    pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
-)
-# Пробуем настройки на учебных строках. Лучший вариант автоматически обучается ещё раз на всей учебной части.
-search.fit(X_train, y_train)
-# В таблице test означает валидационный фолд, rank=1 соответствует лучшему среднему.
-cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
-display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
-print("Лучшие параметры", search.best_params_)
+def prepare_variant_folds(preprocessing):
+    """Готовим вопросы и ответы отдельно для каждой части."""
+    prepared = []
+    for i, j in cv.split(X_train, y_train):
+        # clone даёт чистую копию без медиан и средних прошлой проверки.
+        base = clone(preprocessing)
+        A = base.fit_transform(X_train.iloc[i], y_train.iloc[i])
+        B = base.transform(X_train.iloc[j])
+        prepared.append((A, B, y_train.iloc[i], y_train.iloc[j]))
+    return prepared
+
+
+def score_folds(model_factory, folds):
+    """Каждый раз обучаем новую модель на A и проверяем на B."""
+    scores = []
+    for fold, (A, B, y_tr, y_va) in enumerate(folds, start=1):
+        started = perf_counter()
+        model = model_factory().fit(A, y_tr)
+        elapsed = perf_counter() - started
+        predicted = model.predict(B)
+        scores.append({"Фолд": fold, METRIC: measure(y_va, predicted), "Fit, с": elapsed})
+    return pd.DataFrame(scores).set_index("Фолд")
+
+
+def summarize_folds(scores):
+    """Среднее показывает качество, а σ — насколько оно меняется между проверками."""
+    return {METRIC: scores[METRIC].mean(), "σ": scores[METRIC].std(ddof=0)}
+
+SEED = 42
+if classification:
+    cv = StratifiedKFold(4, shuffle=True, random_state=SEED)
+    METRIC = "F1 macro"
+    def measure(actual, predicted):
+        return f1_score(actual, predicted, average="macro")
+    models = {
+        "Логистическая регрессия": (LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+        "Дерево": (DecisionTreeClassifier(random_state=SEED), {"max_depth": [3, 6]}),
+        "Лес": (RandomForestClassifier(n_estimators=80, random_state=SEED), {"min_samples_leaf": [1, 4]}),
+    }
+else:
+    cv = KFold(4, shuffle=True, random_state=SEED)
+    METRIC = "MAE"
+    measure = mean_absolute_error
+    models = {
+        "Ridge": (Ridge(), {"alpha": [0.1, 1, 10]}),
+        "Дерево": (DecisionTreeRegressor(random_state=SEED), {"max_depth": [3, 6]}),
+        "Лес": (RandomForestRegressor(n_estimators=80, random_state=SEED), {"min_samples_leaf": [1, 4]}),
+    }
+
+
+def make_model(name, params):
+    # Копируем только выбранный алгоритм и задаём настройки текущей попытки.
+    return clone(models[name][0]).set_params(**params)
+
+
+folds = prepare_variant_folds(prep)
+rows = []
+for name, (model, grid) in models.items():
+    for params in ParameterGrid(grid):
+        # Новая модель создаётся отдельно для каждой проверки.
+        scores = score_folds(lambda: make_model(name, params), folds)
+        rows.append({"Модель": name, "Параметры": params, **summarize_folds(scores)})
+
+cv_results = pd.DataFrame(rows).sort_values(METRIC, ascending=not classification, kind="stable")
+display(cv_results.round(4))
+winner = cv_results.iloc[0]
+print(winner["Модель"], winner["Параметры"])
+
 ```
 
 <table border="1" class="dataframe">
   <thead>
     <tr style="text-align: right;">
       <th></th>
-      <th>params</th>
-      <th>mean_train_score</th>
-      <th>mean_test_score</th>
-      <th>std_test_score</th>
-      <th>rank_test_score</th>
+      <th>Модель</th>
+      <th>Параметры</th>
+      <th>MAE</th>
+      <th>σ</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <th>1</th>
-      <td>{'model': Ridge(), 'model__alpha': 1}</td>
-      <td>-43.208034</td>
-      <td>-45.270003</td>
-      <td>1.651628</td>
-      <td>1</td>
+      <td>Ridge</td>
+      <td>{'alpha': 1}</td>
+      <td>45.2700</td>
+      <td>1.6516</td>
     </tr>
     <tr>
       <th>2</th>
-      <td>{'model': Ridge(), 'model__alpha': 10}</td>
-      <td>-43.426755</td>
-      <td>-45.288242</td>
-      <td>1.711956</td>
-      <td>2</td>
+      <td>Ridge</td>
+      <td>{'alpha': 10}</td>
+      <td>45.2882</td>
+      <td>1.7120</td>
     </tr>
     <tr>
       <th>0</th>
-      <td>{'model': Ridge(), 'model__alpha': 0.1}</td>
-      <td>-43.180924</td>
-      <td>-45.327537</td>
-      <td>1.597284</td>
-      <td>3</td>
+      <td>Ridge</td>
+      <td>{'alpha': 0.1}</td>
+      <td>45.3275</td>
+      <td>1.5973</td>
     </tr>
     <tr>
       <th>6</th>
-      <td>{'model': RandomForestRegressor(n_estimators=8...</td>
-      <td>-28.575106</td>
-      <td>-47.322304</td>
-      <td>2.251322</td>
-      <td>4</td>
+      <td>Лес</td>
+      <td>{'min_samples_leaf': 4}</td>
+      <td>47.3223</td>
+      <td>2.2513</td>
     </tr>
     <tr>
       <th>5</th>
-      <td>{'model': RandomForestRegressor(n_estimators=8...</td>
-      <td>-17.987933</td>
-      <td>-47.983010</td>
-      <td>1.573778</td>
-      <td>5</td>
+      <td>Лес</td>
+      <td>{'min_samples_leaf': 1}</td>
+      <td>47.9830</td>
+      <td>1.5738</td>
     </tr>
     <tr>
       <th>3</th>
-      <td>{'model': DecisionTreeRegressor(random_state=4...</td>
-      <td>-42.322722</td>
-      <td>-52.290428</td>
-      <td>3.714205</td>
-      <td>6</td>
+      <td>Дерево</td>
+      <td>{'max_depth': 3}</td>
+      <td>52.2904</td>
+      <td>3.7142</td>
     </tr>
     <tr>
       <th>4</th>
-      <td>{'model': DecisionTreeRegressor(random_state=4...</td>
-      <td>-26.351210</td>
-      <td>-54.937172</td>
-      <td>4.026947</td>
-      <td>7</td>
+      <td>Дерево</td>
+      <td>{'max_depth': 6}</td>
+      <td>54.9372</td>
+      <td>4.0269</td>
     </tr>
   </tbody>
 </table>
 
 ```text
-Лучшие параметры {'model': Ridge(), 'model__alpha': 1}
+Ridge {'alpha': 1}
 ```
 
 <a name="s9"></a>
 
 
 ## 4. Контроль
-mean_test_score в таблице выше относится к фолдам внутри train. Отложенная выборка появляется ниже. Большой разрыв train и CV подсказывает проверить переобучение. При отрицательной MAE значение −40 лучше −60. Для отчёта выводите ошибку с положительным знаком.
+Смотрим на первую строку таблицы. Повторяем её настройки и заново учимся на всех учебных строках. Только теперь проверяем результат на отложенных данных.
 
 Если правильный ответ 100, а прогноз 130, величина ошибки равна 30. Для ответа 100 и прогноза 90 она равна 10. Среднее этих ошибок, MAE, равно 20. В нашем тесте MAE около 42,81 единицы показателя.
 
@@ -723,9 +755,11 @@ from sklearn.metrics import (
     r2_score,
 )
 
-# Забираем готовую модель вместе с правилами заполнения пропусков и обработки столбцов.
-best = search.best_estimator_
-# Даём модели только вопросы из теста. Её ответы записываем в pred, чтобы сравнить с y_test.
+final_pipeline = Pipeline([
+    ("base", prep),
+    ("model", make_model(winner["Модель"], winner["Параметры"])),
+])
+best = final_pipeline.fit(X_train, y_train)
 pred = best.predict(X_test)
 if classification:
     print(classification_report(y_test, pred, zero_division=0))
