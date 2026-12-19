@@ -9,12 +9,15 @@ from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
+# Открываем один раз при старте. В файле сохранены и медианы, и обученный лес.
 model = joblib.load(Path(__file__).with_name('model.joblib'))
 fields = list(model.feature_names_in_)
 
 
 def predict_csv(content):
+    # Поддерживаем исходную выгрузку с $ и подготовленный CSV с запятыми.
     sep = '$' if b'$' in content.split(b'\n', 1)[0] else ','
+    # Строковый тип сохраняет ведущие нули в идентификаторах.
     data = pd.read_csv(BytesIO(content), sep=sep, dtype={'subj_id': 'string'})
     missing = [c for c in ['subj_id', *fields] if c not in data]
     if missing:
@@ -22,7 +25,9 @@ def predict_csv(content):
     ids = data.subj_id.str.strip()
     if data.empty or ids.fillna('').eq('').any():
         raise ValueError('Нужны записи с заполненным subj_id.')
+    # Восстанавливаем порядок осей из обучения. Случайные дополнительные поля исключаем.
     x = data[fields].apply(pd.to_numeric, errors='raise')
+    # Отдельные пустоты заполнит Pipeline. Полностью пустая запись не содержит измерений.
     if x.isna().all(axis=1).any() or np.isinf(x.to_numpy()).any():
         raise ValueError('Проверьте пустые строки датчиков и бесконечные значения.')
     return pd.DataFrame({'subj_id': ids, 'predict': model.predict(x)})
@@ -81,6 +86,7 @@ def page():
         result = predict_csv(request.files['file'].read())
     except (ValueError, KeyError) as exc:
         return render_template_string(PAGE, fields=fields, error=str(exc)), 400
+    # В ссылку помещаем весь CSV. В браузере для удобства показываем первые восемь строк.
     encoded = base64.b64encode(result.to_csv(index=False).encode()).decode()
     return render_template_string(PAGE, table=result.head(8).to_html(index=False),
                                   download=encoded, count=min(8, len(result)), total=len(result))

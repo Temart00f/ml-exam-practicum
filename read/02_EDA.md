@@ -1,23 +1,39 @@
 [← Все темы](../README.md) · [Ноутбук](../02_EDA.ipynb)
 
 # Исследование данных и поиск зависимостей
+
+**Содержание**
+
+- [1. Два числа](#s1)
+- [2. Число и класс](#s2)
+- [3. Две категории](#s3)
+- [4. Отбор и интерпретация](#s4)
+
+
 **Быстрый выбор.** Два числа → диаграмма рассеяния и корреляции. Число и класс → распределения, ANOVA, Краскел–Уоллис, MI. Две категории → таблица сопряжённости, χ² и V Крамера. Числовая цель → F-регрессия, MI и ошибки модели. pandas строит таблицы, matplotlib рисует, scipy.stats проверяет гипотезы, sklearn ранжирует признаки.
 
 [Числа](#num) · [Классы](#cat) · [Категории](#two) · [Отбор](#select)
 
-[1. Два числа](#s1) · [2. Число и класс](#s2) · [3. Две категории](#s3) · [4. Отбор и интерпретация](#s4)
-
 ```python
+# Выделяем контроль до анализа связей. Оценивать признаки по ответам теста нельзя.
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import stats
 from sklearn.datasets import load_iris
 from sklearn.model_selection import train_test_split
-X,y = load_iris(return_X_y=True,as_frame=True)
-X.columns = ['длина чашелистика','ширина чашелистика','длина лепестка','ширина лепестка']
-X, Xtest, y, ytest = train_test_split(X,y,stratify=y,random_state=42)
-display(X.describe().T, y.value_counts())
+
+X_train, y_train = load_iris(return_X_y=True, as_frame=True)
+X_train.columns = [
+    "длина чашелистика",
+    "ширина чашелистика",
+    "длина лепестка",
+    "ширина лепестка",
+]
+X_train, X_test, y_train, y_test = train_test_split(
+    X_train, y_train, stratify=y_train, random_state=42
+)
+display(X_train.describe().T, y_train.value_counts())
 ```
 
 <table border="1" class="dataframe">
@@ -94,22 +110,26 @@ Name: count, dtype: int64
 
 <a name="s1"></a>
 
+
 ## 1. Два числа
 Гистограмма показывает асимметрию и несколько пиков. Диаграмма рассеяния обнаруживает изгиб, кластеры и точки с большим влиянием. Пирсон делит ковариацию на произведение стандартных отклонений. Спирмен делает это после ранжирования. Кендалл сравнивает согласованные и несогласованные пары. Для константы корреляция не определена. При пропусках pandas берёт доступные пары, поэтому размеры выборок могут различаться.
 
 ```python
-fig,ax = plt.subplots(1,3,figsize=(13,3),layout='constrained')
-X.iloc[:,2].hist(ax=ax[0],bins=14)
-ax[0].set_title('Длина лепестка, см')
-ax[1].scatter(X.iloc[:,2],X.iloc[:,3],c=y,cmap='viridis')
-ax[1].set(xlabel='Длина, см',ylabel='Ширина, см')
-im = ax[2].imshow(X.corr(),vmin=-1,vmax=1,cmap='coolwarm')
-ax[2].set(xticks=range(4),yticks=range(4),xticklabels=list('ABCD'),yticklabels=list('ABCD'))
-fig.colorbar(im,ax=ax[2])
+# Смотрим сразу на распределение, отдельные точки и корреляции. Буквы на карте идут в порядке столбцов.
+fig, ax = plt.subplots(1, 3, figsize=(13, 3), layout="constrained")
+X_train.iloc[:, 2].hist(ax=ax[0], bins=14)
+ax[0].set_title("Длина лепестка, см")
+ax[1].scatter(X_train.iloc[:, 2], X_train.iloc[:, 3], c=y_train, cmap="viridis")
+ax[1].set(xlabel="Длина, см", ylabel="Ширина, см")
+im = ax[2].imshow(X_train.corr(), vmin=-1, vmax=1, cmap="coolwarm")
+ax[2].set(
+    xticks=range(4), yticks=range(4), xticklabels=list("ABCD"), yticklabels=list("ABCD")
+)
+fig.colorbar(im, ax=ax[2])
 plt.show()
-print(dict(zip('ABCD',X.columns)))
-for method in ['pearson','spearman','kendall']:
-    print(method,X.corr(method).iloc[2,3].round(3))
+print(dict(zip("ABCD", X_train.columns)))
+for method in ["pearson", "spearman", "kendall"]:
+    print(method, X_train.corr(method).iloc[2, 3].round(3))
 ```
 
 ![Результат 1](img/02_EDA-1.png)
@@ -125,13 +145,15 @@ kendall 0.811
 У симметричной параболы рост на одной стороне компенсирует падение на другой. Взаимная информация измеряет, насколько знание X уменьшает неопределённость Y. Она улавливает немонотонность, не показывает знак и зависит от оценки плотности. Сравниваем с перемешанной целью. Для непрерывного y нужен mutual_info_regression, для категорий — mutual_info_classif.
 
 ```python
+# Сравним известную квадратичную зависимость с её разрушенной копией. Перестановка сохраняет распределение цели.
 from sklearn.feature_selection import mutual_info_regression, f_regression
-u = np.linspace(-2,2,301)
+
+u = np.linspace(-2, 2, 301)
 v = u**2
-print('Пирсон',stats.pearsonr(u,v).statistic)
-print('Линейный F',f_regression(u[:,None],v)[0])
-for target in [v,np.random.default_rng(42).permutation(v)]:
-    print('MI',mutual_info_regression(u[:,None],target,random_state=42))
+print("Пирсон", stats.pearsonr(u, v).statistic)
+print("Линейный F", f_regression(u[:, None], v)[0])
+for target in [v, np.random.default_rng(42).permutation(v)]:
+    print("MI", mutual_info_regression(u[:, None], target, random_state=42))
 ```
 
 ```text
@@ -145,26 +167,34 @@ MI [0.00779049]
 
 <a name="s2"></a>
 
+
 ## 2. Число и класс
 Сначала сравните медианы и перекрытие ящиков. ANOVA проверяет равенство средних независимых групп при близких дисперсиях и нормальных остатках. Для двух независимых групп с разными дисперсиями подойдёт t-тест Уэлча. При сильной асимметрии Краскел–Уоллис сравнивает ранги. Различие медиан можно утверждать при сходной форме распределений. Для пар до/после нужны парные тесты.
 
 Малое p означает, что при нулевой гипотезе столь же или более экстремальная статистика маловероятна. Оно не измеряет размер эффекта. η² показывает долю разброса между группами.
 
 ```python
-from sklearn.feature_selection import f_classif,mutual_info_classif
-x = X.iloc[:,2]
-groups = [x[y==label] for label in sorted(y.unique())]
+# Одинаковая метка задаёт группу. Межгрупповую сумму квадратов делим на общий разброс для оценки размера эффекта.
+from sklearn.feature_selection import f_classif, mutual_info_classif
+
+x = X_train.iloc[:, 2]
+# Отбираем длины лепестков по маске каждого класса. Порядок задаётся sorted.
+groups = [x[y_train == label] for label in sorted(y_train.unique())]
 plt.boxplot(groups)
-plt.xticks([1,2,3],sorted(y.unique()))
-plt.ylabel('Длина лепестка, см')
+plt.xticks([1, 2, 3], sorted(y_train.unique()))
+plt.ylabel("Длина лепестка, см")
 plt.show()
-print(stats.f_oneway(*groups),stats.kruskal(*groups))
-print('Уэлч для 1 и 2:',stats.ttest_ind(groups[1],groups[2],equal_var=False))
-between = sum(len(g)*(g.mean()-x.mean())**2 for g in groups)
-print('η²',between/((x-x.mean())**2).sum())
-f,p = f_classif(X,y)
-display(pd.DataFrame({'F':f,'p':p,'MI':mutual_info_classif(X,y,random_state=42)},
-                     index=X.columns).sort_values('F',ascending=False))
+print(stats.f_oneway(*groups), stats.kruskal(*groups))
+print("Уэлч для 1 и 2:", stats.ttest_ind(groups[1], groups[2], equal_var=False))
+between = sum(len(g) * (g.mean() - x.mean()) ** 2 for g in groups)
+print("η²", between / ((x - x.mean()) ** 2).sum())
+f, p = f_classif(X_train, y_train)
+display(
+    pd.DataFrame(
+        {"F": f, "p": p, "MI": mutual_info_classif(X_train, y_train, random_state=42)},
+        index=X_train.columns,
+    ).sort_values("F", ascending=False)
+)
 ```
 
 ![Результат 2](img/02_EDA-2.png)
@@ -216,17 +246,19 @@ F_onewayResult(statistic=902.6911586292468, pvalue=1.4763230388815612e-68) Krusk
 
 <a name="s3"></a>
 
+
 ## 3. Две категории
 Разобьём длину на интервалы только для демонстрации. В реальной задаче используйте исходные категории. χ² сопоставляет наблюдаемые количества с ожидаемыми при независимости. Передавайте частоты до нормировки. Для редких ячеек в 2×2 подходит точный тест Фишера. V Крамера нормирует χ² с учётом размера таблицы, значения от 0 до 1. Силу связи интерпретируйте в контексте.
 
 ```python
-bins = pd.qcut(x,3,labels=['короткий','средний','длинный'])
-counts = pd.crosstab(bins,y)
+# Для критерия нужны количества. Доли вычисляем только после проверки, перед построением диаграммы.
+bins = pd.qcut(x, 3, labels=["короткий", "средний", "длинный"])
+counts = pd.crosstab(bins, y_train)
 display(counts)
-chi,p,dof,expected = stats.chi2_contingency(counts,correction=False)
-v = np.sqrt(chi/(counts.to_numpy().sum()*(min(counts.shape)-1)))
-print('Минимум ожидаемых',expected.min(),'p',p,'V',v)
-counts.div(counts.sum(axis=1),axis=0).plot.bar(stacked=True,rot=0,ylabel='Доля')
+chi, p, dof, expected = stats.chi2_contingency(counts, correction=False)
+v = np.sqrt(chi / (counts.to_numpy().sum() * (min(counts.shape) - 1)))
+print("Минимум ожидаемых", expected.min(), "p", p, "V", v)
+counts.div(counts.sum(axis=1), axis=0).plot.bar(stacked=True, rot=0, ylabel="Доля")
 plt.show()
 ```
 
@@ -277,34 +309,40 @@ plt.show()
 
 <a name="s4"></a>
 
+
 ## 4. Отбор и интерпретация
 ANOVA и MI выделяют признаки лепестка. Они также сильно связаны между собой. Проверим, достаточно ли двух признаков. SelectKBest внутри Pipeline пересчитывает рейтинг на каждом фолде. Для регрессии замените критерий на f_regression. При проверке множества гипотез контролируйте ложные открытия, например SelectFdr.
 
 Permutation importance измеряет падение качества после перемешивания столбца. Дублирующие признаки могут скрывать важность друг друга. Для оценки используем контрольные строки один раз после выбора. Если будете менять модель по результатам, выделите отдельную валидацию.
 
 ```python
+# Подбор числа полей идёт внутри CV. Перестановки выполняем после выбора, чтобы измерить потерю качества.
 from sklearn.feature_selection import SelectKBest
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GridSearchCV
 from sklearn.inspection import permutation_importance
-pipe = make_pipeline(SelectKBest(f_classif),StandardScaler(),LogisticRegression())
-search = GridSearchCV(pipe,{'selectkbest__k':[1,2,3,'all']},cv=4,scoring='f1_macro')
-search.fit(X,y)
-print(search.best_params_,search.best_estimator_[0].get_feature_names_out())
-imp = permutation_importance(search.best_estimator_,Xtest,ytest,scoring='f1_macro',
-                             n_repeats=15,random_state=42)
-display(pd.DataFrame({'падение F1':imp.importances_mean,'разброс':imp.importances_std},
-                     index=X.columns).sort_values('падение F1',ascending=False))
+
+pipe = make_pipeline(SelectKBest(f_classif), StandardScaler(), LogisticRegression())
+search = GridSearchCV(pipe, {"selectkbest__k": [1, 2, 3, "all"]}, cv=4, scoring="f1_macro")
+# Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
+search.fit(X_train, y_train)
+print(search.best_params_, search.best_estimator_[0].get_feature_names_out())
+# Перемешиваем одно поле за раз. Остальные входы и веса модели фиксированы.
+imp = permutation_importance(
+    search.best_estimator_, X_test, y_test, scoring="f1_macro", n_repeats=15, random_state=42
+)
+display(
+    pd.DataFrame(
+        {"падение F1": imp.importances_mean, "разброс": imp.importances_std},
+        index=X_train.columns,
+    ).sort_values("падение F1", ascending=False)
+)
 ```
 
 ```text
-{'selectkbest__k': 3}
-```
-
-```text
-['длина чашелистика' 'длина лепестка' 'ширина лепестка']
+{'selectkbest__k': 3} ['длина чашелистика' 'длина лепестка' 'ширина лепестка']
 ```
 
 <table border="1" class="dataframe">

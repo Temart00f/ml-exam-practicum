@@ -1,9 +1,22 @@
 [← Все темы](../README.md) · [Ноутбук](../05_App.ipynb)
 
 # Приложение с прогнозом · как собрать модуль С
+
+**Содержание**
+
+- [1. Как выглядит готовое приложение](#s1)
+- [2. Загрузка модели](#s2)
+- [3. Проверка таблицы и прогноз](#s3)
+- [4. Разметка страницы](#s4)
+- [5. Обработчик запроса](#s5)
+- [6. Проверка без запуска сервера](#s6)
+- [7. Что показать в презентации](#s7)
+
+
 **Задача** — получить CSV через форму, проверить структуру, запустить сохранённый Pipeline и вернуть две колонки. Ниже весь код из C/app.py по частям. Для просмотра достаточно страницы GitHub. Библиотеки — Flask для интерфейса, pandas для CSV, joblib для модели, стандартные io и base64 для передачи файла в памяти.
 
 <a name="s1"></a>
+
 
 ## 1. Как выглядит готовое приложение
 ![О проекте](../C/1.png)
@@ -12,9 +25,8 @@
 
 ![Форма](../C/2.png)
 
-[1. Как выглядит готовое приложение](#s1) · [2. Загрузка модели](#s2) · [3. Проверка таблицы и прогноз](#s3) · [4. Разметка страницы](#s4) · [5. Обработчик запроса](#s5) · [6. Проверка без запуска сервера](#s6) · [7. Что показать в презентации](#s7)
-
 <a name="s2"></a>
+
 
 ## 2. Загрузка модели
 Путь относительно __file__ позволяет запустить скрипт из другого каталога. В Jupyter переменной __file__ обычно нет, там используйте Path('C/model.joblib'). Один раз загружаем доверенный Pipeline при старте. Отдельно в обработчике запроса fit не вызываем. Модель должна обучаться на DataFrame со строковыми названиями, иначе feature_names_in_ может отсутствовать.
@@ -31,18 +43,22 @@ from flask import Flask, render_template_string, request
 
 app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024
+# Открываем один раз при старте. В файле сохранены и медианы, и обученный лес.
 model = joblib.load(Path(__file__).with_name('model.joblib'))
 fields = list(model.feature_names_in_)
 ```
 
 <a name="s3"></a>
 
+
 ## 3. Проверка таблицы и прогноз
 Список нужных полей берём из модели. Проверяем отсутствующие имена до выбора столбцов, затем переводим измерения в числа. Если другая задача использует категории, преобразовывайте только числовые поля. Передавайте таблицу целиком в обученный ColumnTransformer. Один ID может законно повторяться в разных наблюдениях.
 
 ```python
 def predict_csv(content):
+    # Поддерживаем исходную выгрузку с $ и подготовленный CSV с запятыми.
     sep = '$' if b'$' in content.split(b'\n', 1)[0] else ','
+    # Строковый тип сохраняет ведущие нули в идентификаторах.
     data = pd.read_csv(BytesIO(content), sep=sep, dtype={'subj_id': 'string'})
     missing = [c for c in ['subj_id', *fields] if c not in data]
     if missing:
@@ -50,7 +66,9 @@ def predict_csv(content):
     ids = data.subj_id.str.strip()
     if data.empty or ids.fillna('').eq('').any():
         raise ValueError('Нужны записи с заполненным subj_id.')
+    # Восстанавливаем порядок осей из обучения. Случайные дополнительные поля исключаем.
     x = data[fields].apply(pd.to_numeric, errors='raise')
+    # Отдельные пустоты заполнит Pipeline. Полностью пустая запись не содержит измерений.
     if x.isna().all(axis=1).any() or np.isinf(x.to_numpy()).any():
         raise ValueError('Проверьте пустые строки датчиков и бесконечные значения.')
     return pd.DataFrame({'subj_id': ids, 'predict': model.predict(x)})
@@ -59,6 +77,7 @@ def predict_csv(content):
 ![Выбран файл](../C/3.png)
 
 <a name="s4"></a>
+
 
 ## 4. Разметка страницы
 У формы обязательны method="post", enctype="multipart/form-data" и name, совпадающий с ключом request.files. Jinja выбирает содержимое в зависимости от адреса и наличия результата. В таблицу попадает HTML, созданный pandas с экранированием значений. Атрибут download задаёт имя файла. Встраивание base64 удобно для небольших файлов, для больших лучше отдельная выдача через send_file.
@@ -110,6 +129,7 @@ small{color:#486371}strong{color:#a63616}
 
 <a name="s5"></a>
 
+
 ## 5. Обработчик запроса
 При GET отдаём экран, при POST формируем результат. Статус 400 означает ошибку во входных данных. При превышении лимита Flask вернёт 413. Адрес 127.0.0.1 доступен локально. Если порт занят, измените его и в строке запуска, и в адресе браузера.
 
@@ -123,6 +143,7 @@ def page():
         result = predict_csv(request.files['file'].read())
     except (ValueError, KeyError) as exc:
         return render_template_string(PAGE, fields=fields, error=str(exc)), 400
+    # В ссылку помещаем весь CSV. В браузере для удобства показываем первые восемь строк.
     encoded = base64.b64encode(result.to_csv(index=False).encode()).decode()
     return render_template_string(PAGE, table=result.head(8).to_html(index=False),
                                   download=encoded, count=min(8, len(result)), total=len(result))
@@ -138,31 +159,38 @@ if __name__ == '__main__':
 
 <a name="s6"></a>
 
+
 ## 6. Проверка без запуска сервера
 Flask test_client передаёт запрос прямо в приложение. Проверяем корректный файл, порядок строк, отказ при потере обязательной оси и отсутствие лишнего столбца индекса. csv хранит текстовые коды, поэтому при повторном чтении явно задаём тип ID.
 
 ```python
+# run_path загружает функции приложения. test_client передаёт запрос прямо во Flask без отдельного процесса.
 from runpy import run_path
 from pathlib import Path
 from io import BytesIO
 import pandas as pd
 import re, base64
-service = run_path('C/app.py')
-client = service['app'].test_client()
-sample = Path('C/example.csv').read_bytes()
 
+service = run_path("C/app.py")
+client = service["app"].test_client()
+sample = Path("C/example.csv").read_bytes()
+
+
+# BytesIO позволяет имитировать загруженный файл без записи на диск.
 def send(data):
-    return client.post('/predict',data={'file':(BytesIO(data),'sample.csv')})
+    return client.post("/predict", data={"file": (BytesIO(data), "sample.csv")})
+
 
 response = send(sample)
 assert response.status_code == 200
-payload = re.search(r'data:text/csv;base64,([^"]+)',response.get_data(as_text=True))[1]
-answer = pd.read_csv(BytesIO(base64.b64decode(payload)),dtype={'subj_id':str})
-assert list(answer) == ['subj_id','predict']
-assert answer.subj_id.equals(pd.read_csv(BytesIO(sample),dtype={'subj_id':str}).subj_id)
-assert send(sample.replace(b'lw_x',b'wrong')).status_code == 400
+# В ссылке CSV закодирован как base64. Извлекаем содержимое до закрывающей кавычки.
+payload = re.search(r'data:text/csv;base64,([^"]+)', response.get_data(as_text=True))[1]
+answer = pd.read_csv(BytesIO(base64.b64decode(payload)), dtype={"subj_id": str})
+assert list(answer) == ["subj_id", "predict"]
+assert answer.subj_id.equals(pd.read_csv(BytesIO(sample), dtype={"subj_id": str}).subj_id)
+assert send(sample.replace(b"lw_x", b"wrong")).status_code == 400
 display(answer)
-print('Проверки пройдены')
+print("Проверки пройдены")
 ```
 
 <table border="1" class="dataframe">
@@ -202,6 +230,7 @@ print('Проверки пройдены')
 ```
 
 <a name="s7"></a>
+
 
 ## 7. Что показать в презентации
 Сохраните четыре состояния в порядке прохождения пользователя. Проверьте читаемость выбранного имени и двух колонок файла. Код сборки слайдов и ZIP приведён в конце [отчёта](Report_01.md). В архив приложения положите исходник, модель со всеми преобразованиями, версии библиотек, образец входа, результат и презентацию.

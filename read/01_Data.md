@@ -1,31 +1,44 @@
 [← Все темы](../README.md) · [Ноутбук](../01_Data.ipynb)
 
 # От сырых таблиц до Pipeline
+
+**Содержание**
+
+- [1. Как обнаружить разделитель и не сдвинуть ответы](#s1)
+- [2. Пропуски, типы и повторы](#s2)
+- [3. Сначала определите, что модель увидит впервые](#s3)
+- [4. Числа и категории в одной модели](#s4)
+- [5. Что проверить перед сдачей](#s5)
+
+
 **Когда открывать** — CSV с неожиданным разделителем, отдельные метки, пропуски, категории, повторяющиеся люди или даты. pandas отвечает за таблицы, NumPy за числа, sklearn за обучаемые преобразования.
 
 [Загрузка](#load) · [Аудит](#audit) · [Разделение](#split) · [Признаки](#prep)
-
-[1. Как обнаружить разделитель и не сдвинуть ответы](#s1) · [2. Пропуски, типы и повторы](#s2) · [3. Сначала определите, что модель увидит впервые](#s3) · [4. Числа и категории в одной модели](#s4) · [5. Что проверить перед сдачей](#s5)
 
 <a name="load"></a>
 
 <a name="s1"></a>
 
+
 ## 1. Как обнаружить разделитель и не сдвинуть ответы
 Если вместо таблицы получился один столбец, прочитайте заголовок как текст. Для русской выгрузки возможны encoding='cp1251', sep=';' и decimal=','. Идентификаторы с ведущими нулями сразу читайте как string. Для Excel подойдёт pd.read_excel с sheet_name и openpyxl. Сразу проверьте форму, несколько записей и типы.
 
 ```python
+# До чтения проверяем первую строку. Иначе неверный разделитель даст один длинный столбец.
 from pathlib import Path
 import numpy as np
 import pandas as pd
-with Path('data.csv').open(encoding='utf-8-sig') as file:
+
+with Path("data.csv").open(encoding="utf-8-sig") as file:
     print(file.readline().strip())
-data = pd.read_csv('data.csv', sep='$', dtype={'subj_id':'string'}, na_values=['?', 'нет данных'])
-labels = pd.read_csv('labels.csv')
+data = pd.read_csv(
+    "data.csv", sep="$", dtype={"subj_id": "string"}, na_values=["?", "нет данных"]
+)
+labels = pd.read_csv("labels.csv")
 assert len(data) == len(labels) and data.index.equals(labels.index)
-df = pd.concat([data,labels],axis=1)
+df = pd.concat([data, labels], axis=1)
 print(df.shape)
-display(df[['time_s','lw_x','lw_y','activity']].sample(3,random_state=42))
+display(df[["time_s", "lw_x", "lw_y", "activity"]].sample(3, random_state=42))
 df.info()
 ```
 
@@ -104,11 +117,12 @@ memory usage: 656.4+ KB
 По позиции соединяйте только гарантированно синхронные файлы. merge нужен, когда строки перемешаны. Для справочника «много записей — один человек» задайте many_to_one. Повтор ключа справа вызовет ошибку вместо размножения строк. Для уникальных записей с обеих сторон укажите one_to_one. Проверяйте пустые ключи до слияния, pandas может сопоставить два пропуска.
 
 ```python
-events = pd.DataFrame({'id':['01','02','01'],'value':[3,7,5]})
-people = pd.DataFrame({'id':['02','01'],'city':['Омск','Томск']})
-joined = events.merge(people,on='id',how='left',validate='many_to_one',indicator=True)
-assert joined._merge.eq('both').all()
-display(joined, joined.groupby('city').value.agg(['size','mean','median']))
+# Один клиент может дать несколько событий. Проверка many_to_one запрещает повторы ключа в справочнике.
+events = pd.DataFrame({"id": ["01", "02", "01"], "value": [3, 7, 5]})
+people = pd.DataFrame({"id": ["02", "01"], "city": ["Омск", "Томск"]})
+joined = events.merge(people, on="id", how="left", validate="many_to_one", indicator=True)
+assert joined._merge.eq("both").all()
+display(joined, joined.groupby("city").value.agg(["size", "mean", "median"]))
 ```
 
 <table border="1" class="dataframe">
@@ -181,17 +195,27 @@ display(joined, joined.groupby('city').value.agg(['size','mean','median']))
 
 <a name="s2"></a>
 
+
 ## 2. Пропуски, типы и повторы
 size считает все записи, count пропускает NaN. Уникальность около 100% у текста подсказывает проверить, не является ли он ID. Константа бесполезна для разделения строк. Для дискретной цели смотрите абсолютные числа и доли, для непрерывной — квантили и гистограмму. Код класса 0/1/2 может храниться как число.
 
 ```python
-audit = pd.DataFrame({'тип':df.dtypes,'пусто':df.isna().sum(),
-                      'доля %':df.isna().mean()*100,'разных':df.nunique()})
-display(audit.sort_values('пусто',ascending=False))
-display(df.activity.value_counts(dropna=False,normalize=True))
-display(df.loc[df.duplicated(keep=False),['time_s','lw_x','lw_y','activity']])
-print('Разные ответы на один набор полей:',
-      (df.groupby(list(data),dropna=False).activity.nunique()>1).sum())
+# Сравниваем число пустот и уникальных значений. Отдельно проверяем совпадение всех полей при разных ответах.
+audit = pd.DataFrame(
+    {
+        "тип": df.dtypes,
+        "пусто": df.isna().sum(),
+        "доля %": df.isna().mean() * 100,
+        "разных": df.nunique(),
+    }
+)
+display(audit.sort_values("пусто", ascending=False))
+display(df.activity.value_counts(dropna=False, normalize=True))
+display(df.loc[df.duplicated(keep=False), ["time_s", "lw_x", "lw_y", "activity"]])
+print(
+    "Разные ответы на один набор полей:",
+    (df.groupby(list(data), dropna=False).activity.nunique() > 1).sum(),
+)
 ```
 
 <table border="1" class="dataframe">
@@ -401,13 +425,14 @@ Name: proportion, dtype: float64
 Сохраняйте исходник до преобразования. errors='coerce' превращает ошибки в NaN. Маска ниже показывает именно потерянные при преобразовании строки. Пустую цель обычно исключают из обучения и оставляют для прогноза. Перед удалением дублей выясните, может ли одинаковая покупка законно повториться. У дат проверяйте формат и часовой пояс.
 
 ```python
-raw = pd.Series([' 12,5 ','?','—','8',None])
-numbers = pd.to_numeric(raw.str.strip().str.replace(',','.',regex=False),errors='coerce')
+# Работаем с копией представления. Только так можно показать, какие строки потерялись при преобразовании.
+raw = pd.Series([" 12,5 ", "?", "—", "8", None])
+numbers = pd.to_numeric(raw.str.strip().str.replace(",", ".", regex=False), errors="coerce")
 display(raw[raw.notna() & numbers.isna()])
-dates = pd.to_datetime(['31.12.2025','01.01.2026'],format='%d.%m.%Y')
+dates = pd.to_datetime(["31.12.2025", "01.01.2026"], format="%d.%m.%Y")
 print(dates.dayofweek, dates.month)
-df = df.dropna(subset=['activity']).drop_duplicates().copy()
-df['activity'] = df.activity.str.strip().str.lower()
+df = df.dropna(subset=["activity"]).drop_duplicates().copy()
+df["activity"] = df.activity.str.strip().str.lower()
 ```
 
 ```text
@@ -424,6 +449,7 @@ Index([2, 3], dtype='int32') Index([12, 1], dtype='int32')
 
 <a name="s3"></a>
 
+
 ## 3. Сначала определите, что модель увидит впервые
 * Независимые клиенты — случайный holdout. Для классификации stratify сохраняет доли, если каждый класс достаточно представлен. Для обычной регрессии уберите stratify.
 * Серии одного клиента — GroupShuffleSplit и GroupKFold. При редких классах проверьте их наличие в каждом фолде, попробуйте StratifiedGroupKFold.
@@ -432,22 +458,41 @@ Index([2, 3], dtype='int32') Index([12, 1], dtype='int32')
 Примеры ниже иллюстрируют разные постановки. Для датчиков выбираем группы.
 
 ```python
+# Сначала покажем проблему случайного split, затем оставим в работе деление по участникам.
 from sklearn.model_selection import train_test_split, GroupShuffleSplit, TimeSeriesSplit
+
 idx = np.arange(len(df))
-a,b = train_test_split(idx,test_size=.2,stratify=df.activity,random_state=42)
-print('При случайном делении общих людей:',len(set(df.iloc[a].subj_id)&set(df.iloc[b].subj_id)))
-a,b = next(GroupShuffleSplit(n_splits=1,test_size=.2,random_state=42).split(df,groups=df.subj_id))
-train,test = df.iloc[a].copy(),df.iloc[b].copy()
-assert not set(train.subj_id)&set(test.subj_id)
-series = pd.Series(range(12),index=pd.date_range('2025-01-01',periods=12))
-print(pd.concat([series,series.shift(1).rolling(3).mean()],axis=1).tail())
-for past,future in TimeSeriesSplit(3,gap=1).split(series):
-    print(past,'→',future)
+a, b = train_test_split(idx, test_size=0.2, stratify=df.activity, random_state=42)
+print(
+    "При случайном делении общих людей:",
+    len(set(df.iloc[a].subj_id) & set(df.iloc[b].subj_id)),
+)
 ```
 
 ```text
 При случайном делении общих людей: 32
-             0    1
+```
+
+```python
+# Заново получаем позиции строк с ограничением по людям. Валидация должна имитировать приход нового участника.
+a, b = next(
+    GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42).split(df, groups=df.subj_id)
+)
+X_train, X_test = df.iloc[a].copy(), df.iloc[b].copy()
+assert not set(X_train.subj_id) & set(X_test.subj_id)
+```
+
+```python
+# Для временной задачи создаём отдельный ежедневный ряд в хронологическом порядке.
+series = pd.Series(range(12), index=pd.date_range("2025-01-01", periods=12))
+print(pd.concat([series, series.shift(1).rolling(3).mean()], axis=1).tail())
+# Проверочный отрезок всегда позже обучающего. Между ними остаётся зазор в один шаг.
+for past, future in TimeSeriesSplit(3, gap=1).split(series):
+    print(past, "→", future)
+```
+
+```text
+0    1
 2025-01-08   7  5.0
 2025-01-09   8  6.0
 2025-01-10   9  7.0
@@ -462,12 +507,13 @@ for past,future in TimeSeriesSplit(3,gap=1).split(series):
 Межквартильный размах устойчив к отдельным скачкам. За 1,5 IQR часто встречаются реальные редкие события. Если это подтверждённая ошибка, замените её на NaN. При обрезке границы оценивайте внутри каждого train. В примере только считаем подозрительные значения. Норма трёх осей меньше зависит от ориентации, но теряет направление. При пропуске компоненты не подставляем ноль.
 
 ```python
-q1,q3 = train.lw_x.quantile([.25,.75])
-margin = 1.5*(q3-q1)
-print(train.lw_x.dropna().between(q1-margin,q3+margin).value_counts())
-for part in [train,test]:
-    part['norm'] = np.sqrt(part[['lw_x','lw_y','lw_z']].pow(2).sum(axis=1,min_count=3))
-display(train.groupby('activity').norm.describe())
+# Квартили измеряем на X_train. Пустоты исключаем из подсчёта выбросов, иначе отрицание between пометит их.
+q1, q3 = X_train.lw_x.quantile([0.25, 0.75])
+margin = 1.5 * (q3 - q1)
+print(X_train.lw_x.dropna().between(q1 - margin, q3 + margin).value_counts())
+for part in [X_train, X_test]:
+    part["norm"] = np.sqrt(part[["lw_x", "lw_y", "lw_z"]].pow(2).sum(axis=1, min_count=3))
+display(X_train.groupby("activity").norm.describe())
 ```
 
 ```text
@@ -565,33 +611,42 @@ Name: count, dtype: int64
 
 <a name="s4"></a>
 
+
 ## 4. Числа и категории в одной модели
 Числа заполняем медианой. При симметрии годится среднее. add_indicator сохраняет сигнал отсутствия для полей с пропусками при fit. StandardScaler вычитает среднее и делит на стандартное отклонение. RobustScaler использует медиану и IQR. MinMaxScaler переносит обучающий диапазон в [0,1], будущие значения могут выйти за него. Масштаб важен для расстояний и регуляризации.
 
 В учебном примере используем пол для демонстрации категорий. В итоговом решении анкету исключаем. OneHotEncoder создаёт флаг на значение, handle_unknown='ignore' превращает новую категорию в нули. Для реального порядка вроде S/M/L задайте OrdinalEncoder с явным порядком. Не присваивайте произвольные ранги городам.
 
 ```python
+# Две ветки получают разные типы данных. На выходе sklearn соединяет их в одну матрицу.
 from sklearn.preprocessing import StandardScaler, OneHotEncoder, OrdinalEncoder
 from sklearn.impute import SimpleImputer
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LogisticRegression
 
-num = ['lw_x','lw_y','lw_z','norm']
-cat = ['gender']
-numeric = make_pipeline(SimpleImputer(strategy='median',add_indicator=True),StandardScaler())
-categorical = make_pipeline(SimpleImputer(strategy='most_frequent'),
-                            OneHotEncoder(handle_unknown='ignore'))
-prep = ColumnTransformer([('numbers',numeric,num),('categories',categorical,cat)],
-                         remainder='drop')
-pipe = make_pipeline(prep,LogisticRegression(max_iter=1000))
-pipe.fit(train[num+cat],train.activity)
-example = test[num+cat].head(3).copy()
-example['gender'] = 'unknown'
+num = ["lw_x", "lw_y", "lw_z", "norm"]
+cat = ["gender"]
+numeric = make_pipeline(
+    SimpleImputer(strategy="median", add_indicator=True), StandardScaler()
+)
+categorical = make_pipeline(
+    SimpleImputer(strategy="most_frequent"), OneHotEncoder(handle_unknown="ignore")
+)
+prep = ColumnTransformer(
+    [("numbers", numeric, num), ("categories", categorical, cat)], remainder="drop"
+)
+pipe = make_pipeline(prep, LogisticRegression(max_iter=1000))
+pipe.fit(X_train[num + cat], X_train.activity)
+# Проверяем новый уровень категории, который модель не встречала при обучении.
+example = X_test[num + cat].head(3).copy()
+example["gender"] = "unknown"
 print(prep.get_feature_names_out())
 print(pipe.predict(example))
-order = OrdinalEncoder(categories=[['S','M','L']],handle_unknown='use_encoded_value',unknown_value=-1)
-print(order.fit([['S'],['M'],['L']]).transform([['L'],['XL']]))
+order = OrdinalEncoder(
+    categories=[["S", "M", "L"]], handle_unknown="use_encoded_value", unknown_value=-1
+)
+print(order.fit([["S"], ["M"], ["L"]]).transform([["L"], ["XL"]]))
 ```
 
 ```text
@@ -605,6 +660,7 @@ print(order.fit([['S'],['M'],['L']]).transform([['L'],['XL']]))
 ```
 
 <a name="s5"></a>
+
 
 ## 5. Что проверить перед сдачей
 Передавайте в GridSearchCV весь pipe. Тогда fit_transform применяется к обучающему фолду, transform к проверочному. Раздельный get_dummies способен дать несовместимые столбцы. Если категорий тысячи, ограничьте min_frequency и оставьте разреженную матрицу. Деревьям масштабирование обычно не требуется. Для неизвестных данных сохраните имена столбцов, порядок классов и версию sklearn.

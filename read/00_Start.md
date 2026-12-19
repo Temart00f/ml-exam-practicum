@@ -1,6 +1,22 @@
 [← Все темы](../README.md) · [Ноутбук](../00_Start.ipynb)
 
 # Быстрый старт на экзамене
+
+**Содержание**
+
+- [1. Рабочий шаблон для двух типов задач](#s1)
+- [2. Подготовка](#s2)
+- [3. Три модели одной командой](#s3)
+- [4. Контроль](#s4)
+- [5. Выгрузка и контрольное чтение](#s5)
+- [Регрессия · готовый второй проход](#s6)
+- [2. Подготовка](#s7)
+- [3. Три модели одной командой](#s8)
+- [4. Контроль](#s9)
+- [5. Выгрузка и контрольное чтение](#s10)
+- [Если появилась ошибка](#s11)
+
+
 **За первую минуту** определите, что означает одна строка, какой столбец предсказываем, какие поля доступны в момент прогноза и что считается ошибкой. Выпишите требуемые файлы. Сразу назовите отчёт по номеру места. После каждого пункта оставляйте вывод с числом и объяснением принятого решения.
 
 | Что встретилось | Где искать |
@@ -10,38 +26,48 @@
 | Нужно предсказать класс, выбрать порог, построить ROC | [03 · Классификация](03_Classification.md) |
 | Нужно предсказать число, объяснить ошибку | [04 · Регрессия](04_Regression.md) |
 | Дашборд, выгрузка, архив, скриншоты | [Разбор прошлого экзамена](Report_01.md) и [05 · Приложение](05_App.md) |
+| Сравнить заполнение, выбросы, кодирование | [06 · Варианты предобработки](06_Preprocessing.md) |
+| Редкий класс, Optuna и цена ошибок | [07 · Эксперименты](07_Models.md) |
+| Время, события, текст, кластеры, изображения и ранжирование | [08 · Сценарии](08_Scenarios.md) |
+| Много нулей, квантили и время до события | [09 · Особые задачи](09_Regression_Cases.md) |
 
 <a name="s1"></a>
+
 
 ## 1. Рабочий шаблон для двух типов задач
 Сначала показана классификация, ниже есть второй готовый проход для регрессии. Для своего файла замените блок генерации на pd.read_csv, задайте target и исключите ID, будущие признаки и производные ответа. Здесь строки независимы. Для повторов участников используйте схему из отчёта. Все примеры работают без скачивания датасетов.
 
-[1. Рабочий шаблон для двух типов задач](#s1) · [2. Подготовка](#s2) · [3. Три модели одной командой](#s3) · [4. Контроль](#s4) · [5. Выгрузка и контрольное чтение](#s5) · [Регрессия · готовый второй проход](#s6) · [2. Подготовка](#s7) · [3. Три модели одной командой](#s8) · [4. Контроль](#s9) · [5. Выгрузка и контрольное чтение](#s10) · [Если появилась ошибка](#s11)
-
 ```python
+# Определяем тип задачи по смыслу ответа. Числовые коды классов тоже требуют классификатора.
 import pandas as pd
 import numpy as np
-from sklearn.datasets import load_iris,load_diabetes
-from sklearn.model_selection import train_test_split,KFold,StratifiedKFold,GridSearchCV
-from sklearn.preprocessing import OneHotEncoder,StandardScaler
+from sklearn.datasets import load_iris, load_diabetes
+from sklearn.model_selection import train_test_split, KFold, StratifiedKFold, GridSearchCV
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline,make_pipeline
-from sklearn.linear_model import LogisticRegression,Ridge
-from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor
-from sklearn.tree import DecisionTreeClassifier,DecisionTreeRegressor
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
-task = 'classification'
-assert task in ['classification','regression']
-classification = task == 'classification'
+task = "classification"
+assert task in ["classification", "regression"]
+classification = task == "classification"
 df = load_iris(as_frame=True).frame if classification else load_diabetes(as_frame=True).frame
-target = 'target'
+target = "target"
 df = df.dropna(subset=[target]).drop_duplicates()
-X,y = df.drop(columns=target),df[target]
-X,Xt,y,yt = train_test_split(X,y,test_size=.2,random_state=42,
-                            stratify=y if classification else None)
-print(X.shape,Xt.shape)
-display(X.head(2))
+X_train, y_train = df.drop(columns=target), df[target]
+# Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
+X_train, X_test, y_train, y_test = train_test_split(
+    X_train,
+    y_train,
+    test_size=0.2,
+    random_state=42,
+    stratify=y_train if classification else None,
+)
+print(X_train.shape, X_test.shape)
+display(X_train.head(2))
 ```
 
 ```text
@@ -78,17 +104,28 @@ display(X.head(2))
 
 <a name="s2"></a>
 
+
 ## 2. Подготовка
 Проверьте типы вручную. Числовой код района часто лучше перевести в строку. Уберите или разложите даты. Встроенные наборы числовые, ветка категорий подключится автоматически, когда такие поля появятся.
 
 ```python
-numbers = X.select_dtypes(include='number').columns.tolist()
-categories = X.columns.difference(numbers).tolist()
-prep = ColumnTransformer([
-    ('num',make_pipeline(SimpleImputer(strategy='median'),StandardScaler()),numbers),
-    ('cat',make_pipeline(SimpleImputer(strategy='most_frequent'),
-                         OneHotEncoder(handle_unknown='ignore')),categories)])
-print(numbers,categories)
+# Списки полей определяем по train. Одинаковый ColumnTransformer обработает все будущие строки.
+numbers = X_train.select_dtypes(include="number").columns.tolist()
+categories = X_train.columns.difference(numbers).tolist()
+prep = ColumnTransformer(
+    [
+        ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numbers),
+        (
+            "cat",
+            make_pipeline(
+                SimpleImputer(strategy="most_frequent"),
+                OneHotEncoder(handle_unknown="ignore"),
+            ),
+            categories,
+        ),
+    ]
+)
+print(numbers, categories)
 ```
 
 ```text
@@ -97,34 +134,41 @@ print(numbers,categories)
 
 <a name="s3"></a>
 
+
 ## 3. Три модели одной командой
 В списке сеток каждая модель получает собственные параметры. Первый кандидат — линейный ориентир, второй объясним порогами, третий усредняет деревья. При большом числе комбинаций используйте RandomizedSearchCV с n_iter и random_state. Не запускайте одновременно все ядра на двух уровнях. Для сдачи лучше иметь полностью выполненную небольшую сетку.
 
 ```python
+# Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
 if classification:
     linear = LogisticRegression(max_iter=2000)
     tree = DecisionTreeClassifier(random_state=42)
-    forest = RandomForestClassifier(random_state=42,n_estimators=80)
-    strength = 'model__C'
-    cv = StratifiedKFold(4,shuffle=True,random_state=42)
-    scoring = 'f1_macro'
+    forest = RandomForestClassifier(random_state=42, n_estimators=80)
+    strength = "model__C"
+    cv = StratifiedKFold(4, shuffle=True, random_state=42)
+    scoring = "f1_macro"
 else:
     linear = Ridge()
     tree = DecisionTreeRegressor(random_state=42)
-    forest = RandomForestRegressor(random_state=42,n_estimators=80)
-    strength = 'model__alpha'
-    cv = KFold(4,shuffle=True,random_state=42)
-    scoring = 'neg_mean_absolute_error'
+    forest = RandomForestRegressor(random_state=42, n_estimators=80)
+    strength = "model__alpha"
+    cv = KFold(4, shuffle=True, random_state=42)
+    scoring = "neg_mean_absolute_error"
 
-pipeline = Pipeline([('prep',prep),('model',linear)])
-grid = [{'model':[linear],strength:[.1,1,10]},
-        {'model':[tree],'model__max_depth':[3,6]},
-        {'model':[forest],'model__min_samples_leaf':[1,4]}]
-search = GridSearchCV(pipeline,grid,cv=cv,scoring=scoring,return_train_score=True,error_score='raise')
-search.fit(X,y)
-cols = ['params','mean_train_score','mean_test_score','std_test_score','rank_test_score']
-display(pd.DataFrame(search.cv_results_)[cols].sort_values('rank_test_score'))
-print('Лучшие параметры',search.best_params_)
+pipeline = Pipeline([("prep", prep), ("model", linear)])
+grid = [
+    {"model": [linear], strength: [0.1, 1, 10]},
+    {"model": [tree], "model__max_depth": [3, 6]},
+    {"model": [forest], "model__min_samples_leaf": [1, 4]},
+]
+search = GridSearchCV(
+    pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
+)
+# Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
+search.fit(X_train, y_train)
+cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
+display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
+print("Лучшие параметры", search.best_params_)
 ```
 
 <table border="1" class="dataframe">
@@ -204,18 +248,33 @@ print('Лучшие параметры',search.best_params_)
 
 <a name="s4"></a>
 
+
 ## 4. Контроль
 mean_test_score в таблице выше относится к фолдам внутри train. Отложенная выборка появляется ниже. Большой разрыв train и CV подсказывает проверить переобучение. При отрицательной MAE значение −40 лучше −60. Для отчёта выводите ошибку с положительным знаком.
 
 ```python
-from sklearn.metrics import classification_report,mean_absolute_error,mean_squared_error,r2_score
+# Только теперь открываем тест. Передаём сырые признаки, поскольку подготовка уже входит в best.
+from sklearn.metrics import (
+    classification_report,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
+
+# GridSearchCV уже переобучил победителя на всей обучающей части.
 best = search.best_estimator_
-pred = best.predict(Xt)
+pred = best.predict(X_test)
 if classification:
-    print(classification_report(yt,pred,zero_division=0))
+    print(classification_report(y_test, pred, zero_division=0))
 else:
-    print('MAE',mean_absolute_error(yt,pred),'RMSE',np.sqrt(mean_squared_error(yt,pred)),
-          'R²',r2_score(yt,pred))
+    print(
+        "MAE",
+        mean_absolute_error(y_test, pred),
+        "RMSE",
+        np.sqrt(mean_squared_error(y_test, pred)),
+        "R²",
+        r2_score(y_test, pred),
+    )
 ```
 
 ```text
@@ -232,26 +291,30 @@ weighted avg       0.93      0.93      0.93        30
 
 <a name="s5"></a>
 
+
 ## 5. Выгрузка и контрольное чтение
-Для демонстрации пишем во временную папку, которая очищается при выходе из with. Чтобы оставить результат, замените путь root на Path('result') и создайте её через mkdir(exist_ok=True). Вместо индекса используйте реальный ID из исходного файла в порядке Xt. Не сортируйте его отдельно.
+Для демонстрации пишем во временную папку, которая очищается при выходе из with. Чтобы оставить результат, замените путь root на Path('result') и создайте её через mkdir(exist_ok=True). Вместо индекса используйте реальный ID из исходного файла в порядке X_test. Не сортируйте его отдельно.
 
 ```python
+# После записи повторяем прогноз. Так можно обнаружить сохранение только последнего шага Pipeline.
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import joblib
+
 with TemporaryDirectory() as folder:
     root = Path(folder)
-    joblib.dump(best,root/'model.joblib')
-    restored = joblib.load(root/'model.joblib')
-    assert np.array_equal(restored.predict(Xt),pred)
-    output = pd.DataFrame({'row_id':Xt.index,'predict':pred})
-    output.to_csv(root/'prediction.csv',index=False)
-    with ZipFile(root/'data.zip','w',ZIP_DEFLATED) as z:
-        for name in ['model.joblib','prediction.csv']:
-            z.write(root/name,name)
-    with ZipFile(root/'data.zip') as z:
-        print(z.namelist(),z.testzip())
+    joblib.dump(best, root / "model.joblib")
+    restored = joblib.load(root / "model.joblib")
+    # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
+    assert np.array_equal(restored.predict(X_test), pred)
+    output = pd.DataFrame({"row_id": X_test.index, "predict": pred})
+    output.to_csv(root / "prediction.csv", index=False)
+    with ZipFile(root / "data.zip", "w", ZIP_DEFLATED) as z:
+        for name in ["model.joblib", "prediction.csv"]:
+            z.write(root / name, name)
+    with ZipFile(root / "data.zip") as z:
+        print(z.namelist(), z.testzip())
     display(output.head())
 ```
 
@@ -298,33 +361,41 @@ with TemporaryDirectory() as folder:
 
 <a name="s6"></a>
 
+
 ## Регрессия · готовый второй проход
 Тот же шаблон с числовой целью. Ниже видны параметры и ошибки на встроенном наборе diabetes.
 
 ```python
+# Определяем тип задачи по смыслу ответа. Числовые коды классов тоже требуют классификатора.
 import pandas as pd
 import numpy as np
-from sklearn.datasets import load_iris,load_diabetes
-from sklearn.model_selection import train_test_split,KFold,StratifiedKFold,GridSearchCV
-from sklearn.preprocessing import OneHotEncoder,StandardScaler
+from sklearn.datasets import load_iris, load_diabetes
+from sklearn.model_selection import train_test_split, KFold, StratifiedKFold, GridSearchCV
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline,make_pipeline
-from sklearn.linear_model import LogisticRegression,Ridge
-from sklearn.ensemble import RandomForestClassifier,RandomForestRegressor
-from sklearn.tree import DecisionTreeClassifier,DecisionTreeRegressor
+from sklearn.pipeline import Pipeline, make_pipeline
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
-task = 'regression'
-assert task in ['classification','regression']
-classification = task == 'classification'
+task = "regression"
+assert task in ["classification", "regression"]
+classification = task == "classification"
 df = load_iris(as_frame=True).frame if classification else load_diabetes(as_frame=True).frame
-target = 'target'
+target = "target"
 df = df.dropna(subset=[target]).drop_duplicates()
-X,y = df.drop(columns=target),df[target]
-X,Xt,y,yt = train_test_split(X,y,test_size=.2,random_state=42,
-                            stratify=y if classification else None)
-print(X.shape,Xt.shape)
-display(X.head(2))
+X_train, y_train = df.drop(columns=target), df[target]
+# Все четыре объекта получаем одним вызовом. Так строки и ответы перемешиваются вместе.
+X_train, X_test, y_train, y_test = train_test_split(
+    X_train,
+    y_train,
+    test_size=0.2,
+    random_state=42,
+    stratify=y_train if classification else None,
+)
+print(X_train.shape, X_test.shape)
+display(X_train.head(2))
 ```
 
 ```text
@@ -379,17 +450,28 @@ display(X.head(2))
 
 <a name="s7"></a>
 
+
 ## 2. Подготовка
 Проверьте типы вручную. Числовой код района часто лучше перевести в строку. Уберите или разложите даты. Встроенные наборы числовые, ветка категорий подключится автоматически, когда такие поля появятся.
 
 ```python
-numbers = X.select_dtypes(include='number').columns.tolist()
-categories = X.columns.difference(numbers).tolist()
-prep = ColumnTransformer([
-    ('num',make_pipeline(SimpleImputer(strategy='median'),StandardScaler()),numbers),
-    ('cat',make_pipeline(SimpleImputer(strategy='most_frequent'),
-                         OneHotEncoder(handle_unknown='ignore')),categories)])
-print(numbers,categories)
+# Списки полей определяем по train. Одинаковый ColumnTransformer обработает все будущие строки.
+numbers = X_train.select_dtypes(include="number").columns.tolist()
+categories = X_train.columns.difference(numbers).tolist()
+prep = ColumnTransformer(
+    [
+        ("num", make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), numbers),
+        (
+            "cat",
+            make_pipeline(
+                SimpleImputer(strategy="most_frequent"),
+                OneHotEncoder(handle_unknown="ignore"),
+            ),
+            categories,
+        ),
+    ]
+)
+print(numbers, categories)
 ```
 
 ```text
@@ -398,34 +480,41 @@ print(numbers,categories)
 
 <a name="s8"></a>
 
+
 ## 3. Три модели одной командой
 В списке сеток каждая модель получает собственные параметры. Первый кандидат — линейный ориентир, второй объясним порогами, третий усредняет деревья. При большом числе комбинаций используйте RandomizedSearchCV с n_iter и random_state. Не запускайте одновременно все ядра на двух уровнях. Для сдачи лучше иметь полностью выполненную небольшую сетку.
 
 ```python
+# Сравним три семейства на одних разбиениях. У каждого кандидата своя сетка допустимых параметров.
 if classification:
     linear = LogisticRegression(max_iter=2000)
     tree = DecisionTreeClassifier(random_state=42)
-    forest = RandomForestClassifier(random_state=42,n_estimators=80)
-    strength = 'model__C'
-    cv = StratifiedKFold(4,shuffle=True,random_state=42)
-    scoring = 'f1_macro'
+    forest = RandomForestClassifier(random_state=42, n_estimators=80)
+    strength = "model__C"
+    cv = StratifiedKFold(4, shuffle=True, random_state=42)
+    scoring = "f1_macro"
 else:
     linear = Ridge()
     tree = DecisionTreeRegressor(random_state=42)
-    forest = RandomForestRegressor(random_state=42,n_estimators=80)
-    strength = 'model__alpha'
-    cv = KFold(4,shuffle=True,random_state=42)
-    scoring = 'neg_mean_absolute_error'
+    forest = RandomForestRegressor(random_state=42, n_estimators=80)
+    strength = "model__alpha"
+    cv = KFold(4, shuffle=True, random_state=42)
+    scoring = "neg_mean_absolute_error"
 
-pipeline = Pipeline([('prep',prep),('model',linear)])
-grid = [{'model':[linear],strength:[.1,1,10]},
-        {'model':[tree],'model__max_depth':[3,6]},
-        {'model':[forest],'model__min_samples_leaf':[1,4]}]
-search = GridSearchCV(pipeline,grid,cv=cv,scoring=scoring,return_train_score=True,error_score='raise')
-search.fit(X,y)
-cols = ['params','mean_train_score','mean_test_score','std_test_score','rank_test_score']
-display(pd.DataFrame(search.cv_results_)[cols].sort_values('rank_test_score'))
-print('Лучшие параметры',search.best_params_)
+pipeline = Pipeline([("prep", prep), ("model", linear)])
+grid = [
+    {"model": [linear], strength: [0.1, 1, 10]},
+    {"model": [tree], "model__max_depth": [3, 6]},
+    {"model": [forest], "model__min_samples_leaf": [1, 4]},
+]
+search = GridSearchCV(
+    pipeline, grid, cv=cv, scoring=scoring, return_train_score=True, error_score="raise"
+)
+# Обучение видит только train. Преобразования оцениваются заново внутри каждого фолда.
+search.fit(X_train, y_train)
+cols = ["params", "mean_train_score", "mean_test_score", "std_test_score", "rank_test_score"]
+display(pd.DataFrame(search.cv_results_)[cols].sort_values("rank_test_score"))
+print("Лучшие параметры", search.best_params_)
 ```
 
 <table border="1" class="dataframe">
@@ -505,18 +594,33 @@ print('Лучшие параметры',search.best_params_)
 
 <a name="s9"></a>
 
+
 ## 4. Контроль
 mean_test_score в таблице выше относится к фолдам внутри train. Отложенная выборка появляется ниже. Большой разрыв train и CV подсказывает проверить переобучение. При отрицательной MAE значение −40 лучше −60. Для отчёта выводите ошибку с положительным знаком.
 
 ```python
-from sklearn.metrics import classification_report,mean_absolute_error,mean_squared_error,r2_score
+# Только теперь открываем тест. Передаём сырые признаки, поскольку подготовка уже входит в best.
+from sklearn.metrics import (
+    classification_report,
+    mean_absolute_error,
+    mean_squared_error,
+    r2_score,
+)
+
+# GridSearchCV уже переобучил победителя на всей обучающей части.
 best = search.best_estimator_
-pred = best.predict(Xt)
+pred = best.predict(X_test)
 if classification:
-    print(classification_report(yt,pred,zero_division=0))
+    print(classification_report(y_test, pred, zero_division=0))
 else:
-    print('MAE',mean_absolute_error(yt,pred),'RMSE',np.sqrt(mean_squared_error(yt,pred)),
-          'R²',r2_score(yt,pred))
+    print(
+        "MAE",
+        mean_absolute_error(y_test, pred),
+        "RMSE",
+        np.sqrt(mean_squared_error(y_test, pred)),
+        "R²",
+        r2_score(y_test, pred),
+    )
 ```
 
 ```text
@@ -525,26 +629,30 @@ MAE 42.81199941834889 RMSE 53.7774540653439 R² 0.45414652070698214
 
 <a name="s10"></a>
 
+
 ## 5. Выгрузка и контрольное чтение
-Для демонстрации пишем во временную папку, которая очищается при выходе из with. Чтобы оставить результат, замените путь root на Path('result') и создайте её через mkdir(exist_ok=True). Вместо индекса используйте реальный ID из исходного файла в порядке Xt. Не сортируйте его отдельно.
+Для демонстрации пишем во временную папку, которая очищается при выходе из with. Чтобы оставить результат, замените путь root на Path('result') и создайте её через mkdir(exist_ok=True). Вместо индекса используйте реальный ID из исходного файла в порядке X_test. Не сортируйте его отдельно.
 
 ```python
+# После записи повторяем прогноз. Так можно обнаружить сохранение только последнего шага Pipeline.
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 import joblib
+
 with TemporaryDirectory() as folder:
     root = Path(folder)
-    joblib.dump(best,root/'model.joblib')
-    restored = joblib.load(root/'model.joblib')
-    assert np.array_equal(restored.predict(Xt),pred)
-    output = pd.DataFrame({'row_id':Xt.index,'predict':pred})
-    output.to_csv(root/'prediction.csv',index=False)
-    with ZipFile(root/'data.zip','w',ZIP_DEFLATED) as z:
-        for name in ['model.joblib','prediction.csv']:
-            z.write(root/name,name)
-    with ZipFile(root/'data.zip') as z:
-        print(z.namelist(),z.testzip())
+    joblib.dump(best, root / "model.joblib")
+    restored = joblib.load(root / "model.joblib")
+    # Сопоставляем ответы построчно, чтобы обнаружить даже перестановку.
+    assert np.array_equal(restored.predict(X_test), pred)
+    output = pd.DataFrame({"row_id": X_test.index, "predict": pred})
+    output.to_csv(root / "prediction.csv", index=False)
+    with ZipFile(root / "data.zip", "w", ZIP_DEFLATED) as z:
+        for name in ["model.joblib", "prediction.csv"]:
+            z.write(root / name, name)
+    with ZipFile(root / "data.zip") as z:
+        print(z.namelist(), z.testzip())
     display(output.head())
 ```
 
@@ -590,6 +698,7 @@ with TemporaryDirectory() as folder:
 </table>
 
 <a name="s11"></a>
+
 
 ## Если появилась ошибка
 | Сообщение | Что проверить |
